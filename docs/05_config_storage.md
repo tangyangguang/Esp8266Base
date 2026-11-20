@@ -152,7 +152,7 @@ Esp8266BaseConfig::setIntDeferred("app_counter", cnt);
 Esp8266BaseWiFi::connect(ssid, pass);
 ```
 
-组合格式为 1 字节 SSID 长度标记、32 字节 SSID 槽和 0～63 字节密码。普通启动读取已有双文件凭证，不主动改写。`clearCredentials()` 提交空标记，旧密码文件随 `clearAll()` 清理。有过组合格式的换网或清除后，降级到仅支持双文件的固件需要重新配网。
+组合格式依次保存 1 字节 NUL 标记、1 字节 SSID 长度、SSID 和密码。普通启动读取已有双文件凭证，不主动改写。`clearCredentials()` 提交零长度标记，旧密码文件随 `clearAll()` 清理。换网或清除后降级到仅支持双文件的固件，组合格式会被读为空 SSID，启动后可在配网门户重新配置。
 
 ### Deep sleep 前强制刷盘
 

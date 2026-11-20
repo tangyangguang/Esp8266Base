@@ -37,7 +37,8 @@ bool                 Esp8266BaseWiFi::_recoveryPortalActive = false;
 namespace {
 constexpr size_t SSID_BYTES = 32;
 constexpr size_t PASSWORD_BYTES = 63;
-constexpr size_t PASSWORD_OFFSET = 1 + SSID_BYTES;
+constexpr size_t CREDENTIAL_HEADER_BYTES = 2;
+constexpr size_t CREDENTIAL_BYTES = CREDENTIAL_HEADER_BYTES + SSID_BYTES + PASSWORD_BYTES;
 constexpr char WIFI_SSID_PATH[] = "/cfg_" ESP8266BASE_CFG_KEY_WIFI_SSID;
 constexpr char WIFI_PASSWORD_PATH[] = "/cfg_" ESP8266BASE_CFG_KEY_WIFI_PASS;
 }
@@ -47,27 +48,31 @@ void Esp8266BaseWiFi::_loadCredentials() {
     _staPass[0] = '\0';
     if (!Esp8266BaseConfig::isReady()) return;
 
-    // Old SSID files hold at most 32 bytes. The padded SSID field makes
-    // every combined value longer, including the explicit clear marker.
-    char stored[PASSWORD_OFFSET + PASSWORD_BYTES + 1];
-    if (!Esp8266BaseConfig::_readRaw(WIFI_SSID_PATH, stored, sizeof(stored), true)) return;
-    const size_t length = strlen(stored);
+    uint8_t stored[CREDENTIAL_BYTES];
+    size_t length = 0;
+    if (!Esp8266BaseConfig::_readBytes(WIFI_SSID_PATH, stored, sizeof(stored), length, true)) return;
     if (!length) return;
-    if (length <= SSID_BYTES) {
-        memcpy(_staSSID, stored, length + 1);
+    if (stored[0] != 0) {
+        if (length > SSID_BYTES || memchr(stored, 0, length)) return;
+        memcpy(_staSSID, stored, length);
+        _staSSID[length] = '\0';
         if (!Esp8266BaseConfig::_readRaw(WIFI_PASSWORD_PATH, _staPass, sizeof(_staPass), true))
             _staPass[0] = '\0';
         return;
     }
 
-    const unsigned ssidLength = static_cast<unsigned char>(stored[0]) - 'A';
-    if (ssidLength > SSID_BYTES || !ssidLength) return;
-    for (size_t i = 1 + ssidLength; i < PASSWORD_OFFSET; ++i) {
-        if (stored[i] != ' ') return;
-    }
-    memcpy(_staSSID, stored + 1, ssidLength);
+    if (length < CREDENTIAL_HEADER_BYTES) return;
+    const size_t ssidLength = stored[1];
+    if (!ssidLength || ssidLength > SSID_BYTES || length < CREDENTIAL_HEADER_BYTES + ssidLength)
+        return;
+    const size_t passwordOffset = CREDENTIAL_HEADER_BYTES + ssidLength;
+    const size_t passLength = length - passwordOffset;
+    if (passLength > PASSWORD_BYTES || memchr(stored + CREDENTIAL_HEADER_BYTES, 0,
+                                             length - CREDENTIAL_HEADER_BYTES)) return;
+    memcpy(_staSSID, stored + CREDENTIAL_HEADER_BYTES, ssidLength);
     _staSSID[ssidLength] = '\0';
-    memcpy(_staPass, stored + PASSWORD_OFFSET, length - PASSWORD_OFFSET + 1);
+    memcpy(_staPass, stored + passwordOffset, passLength);
+    _staPass[passLength] = '\0';
 }
 
 bool Esp8266BaseWiFi::_saveCredentials(const char* ssid, size_t ssidLength,
@@ -76,15 +81,17 @@ bool Esp8266BaseWiFi::_saveCredentials(const char* ssid, size_t ssidLength,
     if (ssidLength && Esp8266BaseConfig::_fileMatches(WIFI_SSID_PATH, ssid, ssidLength) &&
         Esp8266BaseConfig::_fileMatches(WIFI_PASSWORD_PATH, pass, passLength)) return true;
 
-    char stored[PASSWORD_OFFSET + PASSWORD_BYTES + 1];
-    stored[0] = static_cast<char>('A' + ssidLength);
-    memcpy(stored + 1, ssid, ssidLength);
-    memset(stored + 1 + ssidLength, ' ', SSID_BYTES - ssidLength);
-    memcpy(stored + PASSWORD_OFFSET, pass, passLength);
-    const size_t length = PASSWORD_OFFSET + passLength;
-    stored[length] = '\0';
+    uint8_t stored[CREDENTIAL_BYTES];
+    // A pre-upgrade firmware reads this path as a C string. Leading NUL
+    // makes it see an empty SSID, without displaying any password bytes.
+    stored[0] = 0;
+    stored[1] = static_cast<uint8_t>(ssidLength);
+    const size_t passwordOffset = CREDENTIAL_HEADER_BYTES + ssidLength;
+    memcpy(stored + CREDENTIAL_HEADER_BYTES, ssid, ssidLength);
+    memcpy(stored + passwordOffset, pass, passLength);
+    const size_t length = passwordOffset + passLength;
     return Esp8266BaseConfig::_fileMatches(WIFI_SSID_PATH, stored, length) ||
-        Esp8266BaseConfig::_writeRaw(WIFI_SSID_PATH, stored);
+        Esp8266BaseConfig::_writeRaw(WIFI_SSID_PATH, stored, length);
 }
 #endif
 

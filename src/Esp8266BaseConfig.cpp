@@ -51,7 +51,8 @@ bool Esp8266BaseConfig::_buildPath(const char* key, char* path, size_t pathLen) 
     return true;
 }
 
-bool Esp8266BaseConfig::_readRaw(const char* path, char* out, size_t len, bool complete) {
+bool Esp8266BaseConfig::_readBytes(const char* path, uint8_t* out, size_t capacity,
+                                   size_t& count, bool complete) {
     File f = LittleFS.open(path, "r");
     if (!f && !LittleFS.exists(path)) {
         // A previous firmware could lose power between renaming the old
@@ -62,15 +63,20 @@ bool Esp8266BaseConfig::_readRaw(const char* path, char* out, size_t len, bool c
     }
     if (!f) return false;
     const size_t size = f.size();
-    if (complete && size >= len) return false;
-    const size_t count = size < len ? size : len - 1;
-    if (count && f.read(reinterpret_cast<uint8_t*>(out), count) != static_cast<int>(count)) return false;
+    if (complete && size > capacity) return false;
+    count = size < capacity ? size : capacity;
+    return !count || f.read(out, count) == static_cast<int>(count);
+}
+
+bool Esp8266BaseConfig::_readRaw(const char* path, char* out, size_t len, bool complete) {
+    size_t count = 0;
+    if (!_readBytes(path, reinterpret_cast<uint8_t*>(out), len - 1, count, complete)) return false;
     if (complete && memchr(out, '\0', count)) return false;
     out[count] = '\0';
     return true;
 }
 
-bool Esp8266BaseConfig::_fileMatches(const char* path, const char* value, size_t length) {
+bool Esp8266BaseConfig::_fileMatches(const char* path, const void* value, size_t length) {
     File f = LittleFS.open(path, "r");
     if (!f || f.size() != length) return false;
     uint8_t bytes[32];
@@ -78,13 +84,13 @@ bool Esp8266BaseConfig::_fileMatches(const char* path, const char* value, size_t
         const size_t remaining = length - offset;
         const size_t count = remaining < sizeof(bytes) ? remaining : sizeof(bytes);
         if (f.read(bytes, count) != static_cast<int>(count) ||
-            memcmp(bytes, value + offset, count) != 0) return false;
+            memcmp(bytes, static_cast<const uint8_t*>(value) + offset, count) != 0) return false;
         offset += count;
     }
     return true;
 }
 
-bool Esp8266BaseConfig::_writeRaw(const char* path, const char* value) {
+bool Esp8266BaseConfig::_writeRaw(const char* path, const void* value, size_t expected) {
     // Config writes run serially in the main loop. The empty key is reserved
     // for staging, so the filename fits even when the destination key is long.
     const char* tmp = "/cfg_";
@@ -93,8 +99,7 @@ bool Esp8266BaseConfig::_writeRaw(const char* path, const char* value) {
         ESP8266BASE_LOG_E_P("Cfg ", "open failed path=%s", tmp);
         return false;
     }
-    size_t expected = strlen(value);
-    size_t written = f.print(value);
+    const size_t written = expected ? f.write(static_cast<const uint8_t*>(value), expected) : 0;
     f.flush();
     f.close();
     if (written != expected) {
@@ -227,7 +232,7 @@ bool Esp8266BaseConfig::_setStrInternal(const char* op, const char* key, const c
         return true;
     }
 
-    bool ok = _writeRaw(path, value);
+    bool ok = _writeRaw(path, value, strlen(value));
     if (_auditEnabled || !ok) {
         ESP8266BASE_LOG_I_P("Cfg ", "config_audit op=%s key=%s old=%s new=%s changed=changed mode=immediate result=%s",
                           op, key, hadOld ? oldVal : "(none)", value,

@@ -34,7 +34,11 @@ struct File {
     std::string path; bool valid=false; size_t offset=0;
     explicit operator bool() const { return valid; }
     size_t size() const { return disk.at(path).size(); }
-    size_t print(const char* s) { disk[path]=s; if(damageStaging) disk[path]+="x"; return strlen(s); }
+    size_t write(const uint8_t* bytes,size_t n) {
+        disk[path].assign(reinterpret_cast<const char*>(bytes),n);
+        if(damageStaging) disk[path]+="x";
+        return n;
+    }
     int read(uint8_t* p,size_t n) {
         n=std::min(n,size()-offset); memcpy(p,disk[path].data()+offset,n); offset+=n;
         return static_cast<int>(n);
@@ -175,13 +179,15 @@ int main() {
     const std::string longPassword=std::string(62,'x')+" ";
     assert(longSSID.size()==32 && longPassword.size()==63);
     assert(Esp8266BaseWiFi::connect(longSSID.c_str(),longPassword.c_str()));
-    assert(disk[ssidPath].size()==96);
+    assert(disk[ssidPath].size()==97 && disk[ssidPath][0]=='\0');
+    // The earlier firmware treats the same bytes as a C-string SSID.
+    assert(Esp8266BaseConfig::getStr(ESP8266BASE_CFG_KEY_WIFI_SSID,stored,sizeof(stored)) && !*stored);
     assert(Esp8266BaseWiFi::begin() && WiFi.ssid==longSSID && WiFi.password==longPassword);
     assert(Esp8266BaseWiFi::connect("open","") && Esp8266BaseWiFi::begin());
     assert(WiFi.ssid=="open" && WiFi.password.empty());
     assert(Esp8266BaseWiFi::clearCredentials() && Esp8266BaseWiFi::begin());
     assert(Esp8266BaseWiFi::state()==Esp8266BaseWiFiState::AP_CONFIG && !*Esp8266BaseWiFi::ssid());
-    disk[ssidPath]=std::string(97,'B');
+    disk[ssidPath]=std::string(98,'B');
     assert(Esp8266BaseWiFi::begin() && Esp8266BaseWiFi::state()==Esp8266BaseWiFiState::AP_CONFIG);
     assert(Esp8266BaseConfig::clearAll() && !disk.count(ssidPath) && !disk.count(passPath));
 

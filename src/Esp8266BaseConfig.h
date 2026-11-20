@@ -114,9 +114,11 @@ private:
 
     // 内部辅助
     static bool _buildPath(const char* key, char* path, size_t pathLen);
-    static bool _writeRaw(const char* path, const char* value);
+    static bool _writeRaw(const char* path, const void* bytes, size_t length);
+    static bool _readBytes(const char* path, uint8_t* out, size_t capacity, size_t& count,
+                           bool complete);
     static bool _readRaw(const char* path, char* out, size_t len, bool complete = false);
-    static bool _fileMatches(const char* path, const char* value, size_t length);
+    static bool _fileMatches(const char* path, const void* bytes, size_t length);
     static bool _enqueue(const char* key, int32_t iv, bool bv, uint8_t type);
     static void _flushOne();
     static bool _setStrInternal(const char* op, const char* key, const char* value);
