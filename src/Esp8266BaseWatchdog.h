@@ -123,6 +123,8 @@ public:
 
 private:
     static void _timerCallback(void*);
+    static Esp8266BaseRestartDecision _requestRestart(Esp8266BaseRecoveryCause cause,
+                                                      Esp8266BaseWatchdogPhase phase);
     static Esp8266BaseRestartDecision _decision(Esp8266BaseRecoveryCause cause, uint32_t nowMs);
     static void _persistMarker(Esp8266BaseRecoveryCause cause, Esp8266BaseWatchdogPhase phase,
                                bool denied,

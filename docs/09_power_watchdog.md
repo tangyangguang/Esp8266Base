@@ -33,7 +33,7 @@ Esp8266BaseSleep::deepSleep(10);
 -DESP8266BASE_WDT_TIMEOUT_MS=2500
 ```
 
-范围限制为 1000～3000ms。`Esp8266Base::handle()` 在轮首推进 heartbeat，并用阶段标记区分 Config、WiFi、Journal、NTP、Web、OTA 和 MQTT。NTP/Web/MQTT 的已知有界阻塞仍通过 `account()` 计入宽限；超过各自上限的部分视为异常。
+范围限制为 1000～3000ms。`Esp8266Base::handle()` 在轮首推进 heartbeat，并用阶段标记区分 Config、WiFi、Journal、NTP、Web、OTA 和 MQTT。WiFi/NTP/Web/MQTT 的已知有界阻塞通过 `account()` 计入宽限。整轮未覆盖耗时超限时先执行安全断开回调，再记录诊断并判断重启预算。同步超限记录本轮未覆盖耗时最大的单段，异步冻结记录停滞时所在阶段。
 
 独立冻结阈值默认 90 秒：
 

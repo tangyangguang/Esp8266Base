@@ -38,6 +38,21 @@ struct WatchdogRtcState {
 };
 
 os_timer_t g_monitorTimer;
+uint32_t phaseStartedMs = 0;
+uint32_t phaseCoveredAtStartMs = 0;
+uint32_t largestUncoveredMs = 0;
+Esp8266BaseWatchdogPhase largestUncoveredPhase = Esp8266BaseWatchdogPhase::LOOP;
+
+void finishPhase(uint32_t now, uint32_t coveredMs, Esp8266BaseWatchdogPhase phase) {
+    const uint32_t elapsed = now - phaseStartedMs;
+    const uint32_t covered = coveredMs - phaseCoveredAtStartMs;
+    if (elapsed > covered && elapsed - covered > largestUncoveredMs) {
+        largestUncoveredMs = elapsed - covered;
+        largestUncoveredPhase = phase;
+    }
+    phaseStartedMs = now;
+    phaseCoveredAtStartMs = coveredMs;
+}
 
 uint32_t checksum(const WatchdogRtcState& state) {
     return RTC_MAGIC ^ state.watchdogCount ^ state.consecutiveRestarts ^
@@ -192,6 +207,10 @@ bool Esp8266BaseWatchdog::begin(uint32_t timeoutMs) {
 void Esp8266BaseWatchdog::cycleStart() {
     _cycleStartMs = millis();
     _coveredMs = 0;
+    phaseStartedMs = _cycleStartMs;
+    phaseCoveredAtStartMs = 0;
+    largestUncoveredMs = 0;
+    largestUncoveredPhase = Esp8266BaseWatchdogPhase::LOOP;
     _phase = static_cast<uint8_t>(Esp8266BaseWatchdogPhase::LOOP);
 #if ESP8266BASE_USE_CRASH
     Esp8266BaseCrash::setPhase(_phase);
@@ -201,6 +220,7 @@ void Esp8266BaseWatchdog::cycleStart() {
 }
 
 void Esp8266BaseWatchdog::setPhase(Esp8266BaseWatchdogPhase phase) {
+    finishPhase(millis(), _coveredMs, static_cast<Esp8266BaseWatchdogPhase>(_phase));
     _phase = static_cast<uint8_t>(phase);
 #if ESP8266BASE_USE_CRASH
     Esp8266BaseCrash::setPhase(_phase);
@@ -217,6 +237,10 @@ void Esp8266BaseWatchdog::account(uint32_t maxBlockMs, uint32_t startedAtMs) {
 void Esp8266BaseWatchdog::handle() {
     if (!_running || _paused) return;
     const uint32_t now = millis();
+    const uint32_t elapsed = now - _cycleStartMs;
+    const uint32_t uncovered = elapsed > _coveredMs ? elapsed - _coveredMs : 0;
+    const bool overrun = uncovered >= _timeoutMs;
+    if (overrun) invokeEmergencyStop();
 #if ESP8266BASE_USE_NTP
     if (Esp8266BaseNTP::isSynced()) {
         _trustedEpoch = Esp8266BaseNTP::timestamp();
@@ -259,23 +283,23 @@ void Esp8266BaseWatchdog::handle() {
                           static_cast<unsigned long>((now - _localLinkHealthySinceMs) / 1000UL),
                           static_cast<unsigned>(_restartsInWindow));
     }
-    const uint32_t elapsed = now - _cycleStartMs;
-    const uint32_t uncovered = elapsed > _coveredMs ? elapsed - _coveredMs : 0;
-    if (uncovered < _timeoutMs) return;
+    if (!overrun) return;
+    finishPhase(now, _coveredMs, static_cast<Esp8266BaseWatchdogPhase>(_phase));
+    const auto phase = largestUncoveredPhase;
 #if ESP8266BASE_USE_JOURNAL
     // flags=watchdog phase, p1=uncovered seconds, p2=covered (declared budget)
     // seconds. Covered>0 on a weak-link WiFi stall distinguishes a legitimate
     // reattach/teardown that merely exceeded its declared budget from a freeze in
     // an entirely unaccounted segment; both stay actionable, not collapsed into
     // one number.
-    Esp8266BaseJournal::recordNow(JNL_STALL, _phase,
+    Esp8266BaseJournal::recordNow(JNL_STALL, static_cast<uint8_t>(phase),
         static_cast<int16_t>(uncovered / 1000UL > 0x7FFFU ? 0x7FFFU : uncovered / 1000UL),
         static_cast<uint16_t>(_coveredMs / 1000UL > 0xFFFFU ? 0xFFFFU : _coveredMs / 1000UL), 0);
 #endif
     ESP8266BASE_LOG_E_P("WDT ", "loop_overrun uncovered=%lums elapsed=%lums covered=%lums phase=%u action=recovery_restart",
                       static_cast<unsigned long>(uncovered), static_cast<unsigned long>(elapsed),
-                      static_cast<unsigned long>(_coveredMs), static_cast<unsigned>(_phase));
-    requestRestart(Esp8266BaseRecoveryCause::LOOP_STALL);
+                      static_cast<unsigned long>(_coveredMs), static_cast<unsigned>(phase));
+    _requestRestart(Esp8266BaseRecoveryCause::LOOP_STALL, phase);
 }
 
 void Esp8266BaseWatchdog::feed() { _lastFeedMs = millis(); }
@@ -326,12 +350,17 @@ Esp8266BaseRestartDecision Esp8266BaseWatchdog::_decision(Esp8266BaseRecoveryCau
 }
 
 Esp8266BaseRestartDecision Esp8266BaseWatchdog::requestRestart(Esp8266BaseRecoveryCause cause) {
+    if (cause == Esp8266BaseRecoveryCause::LOOP_STALL) invokeEmergencyStop();
+    return _requestRestart(cause, static_cast<Esp8266BaseWatchdogPhase>(_phase));
+}
+
+Esp8266BaseRestartDecision Esp8266BaseWatchdog::_requestRestart(
+    Esp8266BaseRecoveryCause cause, Esp8266BaseWatchdogPhase phase) {
     const Esp8266BaseRestartDecision decision = _decision(cause, millis());
-    if (cause == Esp8266BaseRecoveryCause::LOOP_STALL && _emergencyStop) _emergencyStop();
     if (decision != Esp8266BaseRestartDecision::RESTARTING) {
         const bool newDecision = _publishDecision(
-            cause, decision, static_cast<Esp8266BaseWatchdogPhase>(_phase),
-            cause == Esp8266BaseRecoveryCause::LOOP_STALL);
+            cause, decision, phase,
+            cause == Esp8266BaseRecoveryCause::LOOP_STALL && _emergencyStop);
         (void)newDecision;
 #if ESP8266BASE_USE_JOURNAL
         if (newDecision) {
@@ -344,7 +373,8 @@ Esp8266BaseRestartDecision Esp8266BaseWatchdog::requestRestart(Esp8266BaseRecove
                           static_cast<unsigned>(_consecutiveRestarts));
         return decision;
     }
-    _restartNow(cause, static_cast<Esp8266BaseWatchdogPhase>(_phase), false);
+    if (cause != Esp8266BaseRecoveryCause::LOOP_STALL) invokeEmergencyStop();
+    _restartNow(cause, phase, false);
     return Esp8266BaseRestartDecision::RESTARTING;
 }
 
@@ -385,7 +415,6 @@ void Esp8266BaseWatchdog::_restartNow(Esp8266BaseRecoveryCause cause,
                                       Esp8266BaseWatchdogPhase phase, bool asynchronous) {
     os_timer_disarm(&g_monitorTimer);
     _monitorArmed = false;
-    if (_emergencyStop) _emergencyStop();
     if (_consecutiveRestarts < 0xFFU) ++_consecutiveRestarts;
     if (_restartsInWindow < 0xFFU) ++_restartsInWindow;
     if (_budgetWindowStartedEpoch == 0 && _trustedEpoch != 0)
@@ -420,12 +449,12 @@ void Esp8266BaseWatchdog::_timerCallback(void*) {
     os_timer_disarm(&g_monitorTimer);
     _monitorArmed = false;
     const Esp8266BaseWatchdogPhase phase = static_cast<Esp8266BaseWatchdogPhase>(_phase);
-    if (_emergencyStop) _emergencyStop();
+    invokeEmergencyStop();
     const Esp8266BaseRestartDecision decision = _decision(Esp8266BaseRecoveryCause::LOOP_STALL,
                                                            millis());
     if (decision != Esp8266BaseRestartDecision::RESTARTING) {
         _publishDecision(Esp8266BaseRecoveryCause::LOOP_STALL, decision,
-                         phase, true);
+                         phase, _emergencyStop != nullptr);
         _persistMarker(Esp8266BaseRecoveryCause::LOOP_STALL, phase, true,
                        decision);
         _timerHeartbeat = _heartbeat;

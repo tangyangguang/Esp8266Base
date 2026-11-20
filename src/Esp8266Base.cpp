@@ -310,6 +310,9 @@ void Esp8266Base::handle() {
 #endif
 
     // 3. WiFi 连接后触发 NTP / mDNS；WiFi 掉线后重置 mDNS 标志以便重连后重启
+#if ESP8266BASE_USE_WATCHDOG
+    Esp8266BaseWatchdog::setPhase(Esp8266BaseWatchdogPhase::WIFI);
+#endif
     bool wifiNow = Esp8266BaseWiFi::isConnected();
 
 #if ESP8266BASE_USE_WATCHDOG
@@ -319,6 +322,9 @@ void Esp8266Base::handle() {
     (void)wifiNow;
 #endif
 #if ESP8266BASE_USE_NTP
+#if ESP8266BASE_USE_WATCHDOG
+    Esp8266BaseWatchdog::setPhase(Esp8266BaseWatchdogPhase::NTP);
+#endif
     if (!_ntpWasTriggered && wifiNow) {
         Esp8266BaseNTP::begin();
         _ntpWasTriggered = true;
@@ -328,6 +334,9 @@ void Esp8266Base::handle() {
     }
 #endif
 #if ESP8266BASE_USE_MDNS
+#if ESP8266BASE_USE_WATCHDOG
+    Esp8266BaseWatchdog::setPhase(Esp8266BaseWatchdogPhase::MDNS);
+#endif
     if (!_mdnsWasStarted && wifiNow) {
         _mdnsWasStarted = Esp8266BaseMDNS::begin(_hostname);
     } else if (_mdnsWasStarted && !wifiNow) {
