@@ -94,6 +94,7 @@ public:
     static bool isConfigReadAuditEnabled();
 
 private:
+    friend class Esp8266BaseWiFi;
     // deferred 队列条目
     struct DeferredEntry {
         char    key[ESP8266BASE_CFG_KEY_MAX + 1];  // 25B
@@ -109,11 +110,13 @@ private:
     static bool _auditEnabled;                                      // 1B
     static bool _readAuditEnabled;                                  // 1B
     static uint32_t _lastDeferredFlushMs;                           // 4B
+    static uint8_t _nextDeferred;
 
     // 内部辅助
     static bool _buildPath(const char* key, char* path, size_t pathLen);
     static bool _writeRaw(const char* path, const char* value);
-    static bool _readRaw(const char* path, char* out, size_t len);
+    static bool _readRaw(const char* path, char* out, size_t len, bool complete = false);
+    static bool _fileMatches(const char* path, const char* value, size_t length);
     static bool _enqueue(const char* key, int32_t iv, bool bv, uint8_t type);
     static void _flushOne();
     static bool _setStrInternal(const char* op, const char* key, const char* value);

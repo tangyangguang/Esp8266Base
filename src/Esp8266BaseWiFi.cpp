@@ -25,13 +25,68 @@ Esp8266BaseWiFi::StationAction Esp8266BaseWiFi::_stationAction =
     Esp8266BaseWiFi::StationAction::NONE;
 char                 Esp8266BaseWiFi::_apSSID[28]     = "";
 char                 Esp8266BaseWiFi::_ip[16]         = "";
-char                 Esp8266BaseWiFi::_staSSID[64]    = "";
+char                 Esp8266BaseWiFi::_staSSID[33]    = "";
 char                 Esp8266BaseWiFi::_staPass[64]    = "";
 #if ESP8266BASE_WIFI_RECOVERY_BUTTON_ENABLED
 Esp8266BaseRecoveryButtonCore::RecoveryButtonCore Esp8266BaseWiFi::_recoveryButton;
 Esp8266BaseWiFi::RecoveryPortalCallback Esp8266BaseWiFi::_recoveryPortalCallback = nullptr;
 #endif
 bool                 Esp8266BaseWiFi::_recoveryPortalActive = false;
+
+#if ESP8266BASE_USE_WIFI_CONFIG
+namespace {
+constexpr size_t SSID_BYTES = 32;
+constexpr size_t PASSWORD_BYTES = 63;
+constexpr size_t PASSWORD_OFFSET = 1 + SSID_BYTES;
+constexpr char WIFI_SSID_PATH[] = "/cfg_" ESP8266BASE_CFG_KEY_WIFI_SSID;
+constexpr char WIFI_PASSWORD_PATH[] = "/cfg_" ESP8266BASE_CFG_KEY_WIFI_PASS;
+}
+
+void Esp8266BaseWiFi::_loadCredentials() {
+    _staSSID[0] = '\0';
+    _staPass[0] = '\0';
+    if (!Esp8266BaseConfig::isReady()) return;
+
+    // Old SSID files hold at most 32 bytes. The padded SSID field makes
+    // every combined value longer, including the explicit clear marker.
+    char stored[PASSWORD_OFFSET + PASSWORD_BYTES + 1];
+    if (!Esp8266BaseConfig::_readRaw(WIFI_SSID_PATH, stored, sizeof(stored), true)) return;
+    const size_t length = strlen(stored);
+    if (!length) return;
+    if (length <= SSID_BYTES) {
+        memcpy(_staSSID, stored, length + 1);
+        if (!Esp8266BaseConfig::_readRaw(WIFI_PASSWORD_PATH, _staPass, sizeof(_staPass), true))
+            _staPass[0] = '\0';
+        return;
+    }
+
+    const unsigned ssidLength = static_cast<unsigned char>(stored[0]) - 'A';
+    if (ssidLength > SSID_BYTES || !ssidLength) return;
+    for (size_t i = 1 + ssidLength; i < PASSWORD_OFFSET; ++i) {
+        if (stored[i] != ' ') return;
+    }
+    memcpy(_staSSID, stored + 1, ssidLength);
+    _staSSID[ssidLength] = '\0';
+    memcpy(_staPass, stored + PASSWORD_OFFSET, length - PASSWORD_OFFSET + 1);
+}
+
+bool Esp8266BaseWiFi::_saveCredentials(const char* ssid, size_t ssidLength,
+                                      const char* pass, size_t passLength) {
+    if (!Esp8266BaseConfig::isReady()) return false;
+    if (ssidLength && Esp8266BaseConfig::_fileMatches(WIFI_SSID_PATH, ssid, ssidLength) &&
+        Esp8266BaseConfig::_fileMatches(WIFI_PASSWORD_PATH, pass, passLength)) return true;
+
+    char stored[PASSWORD_OFFSET + PASSWORD_BYTES + 1];
+    stored[0] = static_cast<char>('A' + ssidLength);
+    memcpy(stored + 1, ssid, ssidLength);
+    memset(stored + 1 + ssidLength, ' ', SSID_BYTES - ssidLength);
+    memcpy(stored + PASSWORD_OFFSET, pass, passLength);
+    const size_t length = PASSWORD_OFFSET + passLength;
+    stored[length] = '\0';
+    return Esp8266BaseConfig::_fileMatches(WIFI_SSID_PATH, stored, length) ||
+        Esp8266BaseConfig::_writeRaw(WIFI_SSID_PATH, stored);
+}
+#endif
 
 static void _formatIP(const IPAddress& ip, char* out, size_t len) {
     if (!out || len == 0) return;
@@ -82,13 +137,10 @@ bool Esp8266BaseWiFi::begin() {
 
     // 读取凭证并缓存，后续重连直接使用缓存，避免重复读 Flash
 #if ESP8266BASE_USE_WIFI_CONFIG
-    Esp8266BaseConfig::getStr(ESP8266BASE_CFG_KEY_WIFI_SSID, _staSSID, sizeof(_staSSID), "");
+    _loadCredentials();
 #endif
 
     if (strlen(_staSSID) > 0) {
-#if ESP8266BASE_USE_WIFI_CONFIG
-        Esp8266BaseConfig::getStr(ESP8266BASE_CFG_KEY_WIFI_PASS, _staPass, sizeof(_staPass), "");
-#endif
         ESP8266BASE_LOG_I_P("WiFi", "loaded_saved_wifi_credentials ssid=%s password=[redacted] password_length=%u",
                           _staSSID, (unsigned)strlen(_staPass));
         _startSTA(_staSSID, _staPass);
@@ -265,25 +317,20 @@ bool Esp8266BaseWiFi::connect(const char* ssid, const char* pass) {
     }
 
 #if ESP8266BASE_USE_WIFI_CONFIG
-    bool ssidSaved = Esp8266BaseConfig::setStr(ESP8266BASE_CFG_KEY_WIFI_SSID, ssid);
-    bool passSaved = Esp8266BaseConfig::setStr(ESP8266BASE_CFG_KEY_WIFI_PASS, safePass);
+    const bool saved = _saveCredentials(ssid, ssidLen, safePass, passLen);
 #else
-    bool ssidSaved = true;
-    bool passSaved = true;
+    const bool saved = true;
 #endif
-    ESP8266BASE_LOG_I_P("WiFi", "saving_wifi_credentials ssid=%s password=[redacted] password_length=%u ssid_saved=%s password_saved=%s",
-                      ssid, (unsigned)passLen,
-                      ssidSaved ? "yes" : "no", passSaved ? "yes" : "no");
-    if (!ssidSaved || !passSaved) {
+    ESP8266BASE_LOG_I_P("WiFi", "saving_wifi_credentials ssid=%s password=[redacted] password_length=%u saved=%s",
+                      ssid, (unsigned)passLen, saved ? "yes" : "no");
+    if (!saved) {
         ESP8266BASE_LOG_E_P("WiFi", "connect_rejected reason=failed_to_save_credentials");
         return false;
     }
 
     // 更新内存缓存，后续重连无需再读 Flash
-    strncpy(_staSSID, ssid, sizeof(_staSSID) - 1);
-    _staSSID[sizeof(_staSSID) - 1] = '\0';
-    strncpy(_staPass, safePass, sizeof(_staPass) - 1);
-    _staPass[sizeof(_staPass) - 1] = '\0';
+    memmove(_staSSID, ssid, ssidLen + 1);
+    memmove(_staPass, safePass, passLen + 1);
 
     // 若当前在 AP 模式（首启配网或恢复键门户），不能在 HTTP handler 内直接
     // softAPdisconnect/mode：此刻服务本请求的 accepted PCB 与 listen PCB 都挂在
@@ -317,8 +364,7 @@ bool Esp8266BaseWiFi::connect(const char* ssid, const char* pass) {
 // ----------------------------------------------------------------------------
 bool Esp8266BaseWiFi::clearCredentials() {
 #if ESP8266BASE_USE_WIFI_CONFIG
-    Esp8266BaseConfig::setStr(ESP8266BASE_CFG_KEY_WIFI_SSID, "");
-    Esp8266BaseConfig::setStr(ESP8266BASE_CFG_KEY_WIFI_PASS, "");
+    if (!_saveCredentials("", 0, "", 0)) return false;
 #endif
     _staSSID[0] = '\0';
     _staPass[0] = '\0';

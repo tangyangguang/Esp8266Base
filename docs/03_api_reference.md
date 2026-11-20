@@ -299,8 +299,8 @@ static void enableConfigReadAudit(bool enabled);
 
 | Key | 用途 |
 |-----|------|
-| `eb_wifi_ssid` | WiFi STA SSID |
-| `eb_wifi_pass` | WiFi STA 密码 |
+| `eb_wifi_ssid` | WiFi STA 组合凭证，由 WiFi 模块管理 |
+| `eb_wifi_pass` | 旧版 WiFi STA 密码，仅旧格式读取 |
 | `eb_hostname` | 设备持久化 hostname，覆盖 `ESP8266BASE_DEFAULT_HOSTNAME` |
 | `eb_web_pass` | Web Auth 持久化密码，`/auth` 修改后写入，覆盖默认密码 |
 | `eb_wdt_count` | WDT 重启累计次数 |
@@ -316,8 +316,8 @@ Esp8266BaseConfig::setIntDeferred("app_counter", cnt);
 
 // eb_boot_count 是库保留 key，由 Esp8266Base::begin() 自动维护；deep sleep 唤醒不递增
 
-// 低频配置立即写
-Esp8266BaseConfig::setStr(ESP8266BASE_CFG_KEY_WIFI_SSID, ssid);
+// 低频应用配置立即写
+Esp8266BaseConfig::setStr("app_name", "relay");
 
 // 重启前强制刷盘
 Esp8266BaseConfig::flush();
@@ -353,7 +353,7 @@ static void handle();
 ```cpp
 static bool connect(const char* ssid, const char* pass);
 ```
-保存新凭证到 Config 并更新内存缓存，立即尝试连接。Web `/wifi` POST 时调用。STA 运行期换凭证登记 `RECONNECT` 动作由主类有序停网后执行；AP 配网态（首启或恢复门户）下只登记 `EXIT_PORTAL` 动作，由下一轮主循环在有序停网后关闭 AP 并重起 STA，避免在 HTTP handler 内带着活 PCB 拆 AP netif。
+原子保存整组凭证到 Config，成功后更新内存缓存并安排重连。保存失败返回 `false`，继续使用原凭证。Web `/wifi` POST 时调用。STA 运行期换凭证登记 `RECONNECT` 动作由主类有序停网后执行；AP 配网态（首启或恢复门户）下登记 `EXIT_PORTAL`，由下一轮主循环有序停网后关闭 AP 并重起 STA。
 
 写入 Config 前会校验凭证长度：SSID 必须为 1-32 字节，密码必须为 0-63 字节。超限会拒绝保存并记录 `connect_rejected reason=ssid_too_long` 或 `reason=password_too_long`，避免 Config 中保存的值与实际 `WiFi.begin()` 使用的截断值不一致。
 空密码合法，用于连接开放 WiFi；内置 `/wifi` 页面同样允许密码为空。
@@ -361,7 +361,7 @@ static bool connect(const char* ssid, const char* pass);
 ```cpp
 static bool clearCredentials();
 ```
-清除保存的 WiFi 凭证。下次重启将进入 AP 配网。
+成功清除后，下次重启进入 AP 配网。存储失败返回 `false` 并保留原凭证。
 
 ```cpp
 static bool isConnected();

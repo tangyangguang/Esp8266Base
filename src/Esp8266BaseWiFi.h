@@ -135,7 +135,7 @@ public:
     // 保存新凭证并立即重新连接 STA（Web /wifi POST 时调用）
     static bool connect(const char* ssid, const char* pass);
 
-    // 清除保存的 WiFi 凭证，下次重启进入 AP 配网
+    // 清除保存的 WiFi 凭证，成功后下次重启进入 AP 配网
     static bool clearCredentials();
 
     // 当前是否 STA 已连接
@@ -233,7 +233,7 @@ private:
     static StationAction        _stationAction;     // 1B：pending 的运行期 STA 动作
     static char                 _apSSID[28];   // 28B："ESP8266-Config-XXXX\0"
     static char                 _ip[16];       // 16B：点分十进制 IP
-    static char                 _staSSID[64];  // 64B：缓存的 STA SSID，避免重连时重读 Flash
+    static char                 _staSSID[33];  // SSID 最大 32B，另留字符串终止符
     static char                 _staPass[64];  // 64B：缓存的 STA 密码
 #if ESP8266BASE_WIFI_RECOVERY_BUTTON_ENABLED
     static Esp8266BaseRecoveryButtonCore::RecoveryButtonCore _recoveryButton; // 12B（对齐）
@@ -241,6 +241,11 @@ private:
 #endif
     static bool                 _recoveryPortalActive; // 1B：门户由恢复键（非首启）打开
 
+#if ESP8266BASE_USE_WIFI_CONFIG
+    static void _loadCredentials();
+    static bool _saveCredentials(const char* ssid, size_t ssidLength,
+                                 const char* pass, size_t passLength);
+#endif
     static void _startSTA(const char* ssid, const char* pass, bool keepAP = false);
     static void _beginSTA(const char* ssid, const char* pass, bool keepAP);
     static void _startAP(bool recoveryTriggered = false);

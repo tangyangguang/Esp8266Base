@@ -1313,16 +1313,10 @@ void Esp8266BaseWeb::_handleWiFiGet() {
         }
     }
 
-    char ssid[64] = "";
-#if ESP8266BASE_USE_WIFI_CONFIG
-    Esp8266BaseConfig::getStr(ESP8266BASE_CFG_KEY_WIFI_SSID, ssid, sizeof(ssid), "");
-#else
-    strncpy(ssid, Esp8266BaseWiFi::ssid(), sizeof(ssid) - 1);
-#endif
     sendContent_P(WEB_WIFI_FORM_PRE);
     _sendFormToken();
     sendContent_P(WEB_WIFI_FORM_SSID);
-    _sendAttrEscaped(ssid);
+    _sendAttrEscaped(Esp8266BaseWiFi::ssid());
     sendContent_P(WEB_WIFI_FORM_MID);
     // Never echo the persisted secret into HTML. Saving this form requires the
     // operator to enter the password again (or leave it empty for an open AP).

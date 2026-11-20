@@ -66,8 +66,11 @@ static void processSerialInput() {
                 }
 
             } else if (strcmp(cmdBuf, "clear") == 0) {
-                Esp8266BaseWiFi::clearCredentials();
-                ESP8266BASE_LOG_I("Cmd ", "saved_wifi_credentials_cleared restart_to_enter_config_ap");
+                if (Esp8266BaseWiFi::clearCredentials()) {
+                    ESP8266BASE_LOG_I("Cmd ", "saved_wifi_credentials_cleared restart_to_enter_config_ap");
+                } else {
+                    ESP8266BASE_LOG_E("Cmd ", "wifi_credentials_clear_failed");
+                }
 
             } else if (strcmp(cmdBuf, "diag") == 0) {
                 Esp8266Base::logDiagnostics();

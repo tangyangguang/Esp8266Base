@@ -443,14 +443,9 @@ void Esp8266Base::logDiagnostics() {
 #endif
 
     {
-        char ssid[64] = "";
-#if ESP8266BASE_USE_WIFI_CONFIG
-        Esp8266BaseConfig::getStr(ESP8266BASE_CFG_KEY_WIFI_SSID, ssid, sizeof(ssid), "(none)");
-#else
-        strncpy(ssid, Esp8266BaseWiFi::ssid(), sizeof(ssid) - 1);
-#endif
+        const char* ssid = Esp8266BaseWiFi::ssid();
         ESP8266BASE_LOG_I_P("WiFi", "saved_station_ssid=%s default_config_ap_ssid=%s",
-                          ssid, Esp8266BaseWiFi::apSSID());
+                          *ssid ? ssid : "(none)", Esp8266BaseWiFi::apSSID());
     }
 
 #if ESP8266BASE_USE_WATCHDOG

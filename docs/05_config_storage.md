@@ -22,8 +22,8 @@
 
 ```text
 /
-├── cfg_eb_wifi_ssid    → "IOTHOME"
-├── cfg_eb_wifi_pass    → "secret123"
+├── cfg_eb_wifi_ssid    → WiFi 凭证组合值
+├── cfg_eb_wifi_pass    → 双文件格式的密码，组合格式忽略
 ├── cfg_eb_wdt_count    → "5"
 └── cfg_<key>        → <value>
 ```
@@ -57,9 +57,8 @@
 setStr("key", "value")
   → 用栈上小缓冲读旧值比较
   → 相同：直接返回 true，不写 Flash
-  → 不同：写入 /cfg_<key>.tmp → 读回校验
-  → 旧文件改名为 .bak，tmp 提交为正式文件
-  → 提交成功后删除 .bak → yield()
+  → 不同：写入固定临时路径 /cfg_ → 校验长度和全部内容
+  → 用一次 rename 原子替换正式文件 → yield()
 ```
 
 ### Deferred 写入
@@ -91,8 +90,8 @@ static DeferredEntry _deferred[ESP8266BASE_CFG_DEFERRED_SIZE];
 
 | Key | 类型 | 用途 | 写入方式 |
 |-----|------|------|----------|
-| `eb_wifi_ssid` | string | WiFi STA SSID | 立即 |
-| `eb_wifi_pass` | string | WiFi STA 密码 | 立即 |
+| `eb_wifi_ssid` | 库内部编码 | WiFi STA 整组凭证，兼读旧版单独的 SSID | 立即 |
+| `eb_wifi_pass` | string | 旧版单独的密码，组合格式不读取 | 只读 |
 | `eb_hostname` | string | 设备持久化 hostname，覆盖 `ESP8266BASE_DEFAULT_HOSTNAME`，重启生效 | 立即 |
 | `eb_web_pass` | string | Web Auth 持久化密码，`/auth` 修改后写入，覆盖默认密码 | 立即 |
 | `eb_wdt_count` | int32 | WDT 重启累计次数，超时重启后的正常启动阶段补写 | immediate |
@@ -112,13 +111,13 @@ MQTT broker、port、clientId、username、password 和 trust anchor 不属于�
 每次 Flash 写入完成后，立即调用 `yield()`，给 SDK 喂狗和处理 WiFi 事件留出时间。
 
 **规则 3：分散写入和节流**
-`handle()` 到达 deferred flush 间隔后最多处理 1 条 deferred，不在单次 handle 中批量写多条。业务每轮更新同一个 deferred key 时，只覆盖内存 pending 值，不会每轮写 Flash。
+`handle()` 到达 deferred flush 间隔后最多尝试 1 条 pending，轮转扫描队列。失败项保留并在下一轮轮转重试，其他项仍可提交。同一 key 的新延迟写覆盖内存 pending 值。
 
 **规则 4：深睡/重启前 flush**  
 进入 deep sleep 或调用 `ESP.restart()` 前，必须调用 `Esp8266BaseConfig::flush()` 写完所有 pending，并检查返回值。只有全部 pending 写入成功才返回 `true`；失败项会保留在 deferred 队列中，等待后续 `handle()` 或下一次 `flush()` 重试。
 
 **规则 5：提交中断恢复**
-读取正式文件前会检查同路径的 `.bak` 和 `.tmp`：正式文件缺失时优先恢复 `.bak`，没有备份时才提交 `.tmp`。写入流程在临时文件写完并读回校验后，才把旧正式文件切换为备份并提交新文件。OTA 完成路径在 `Update.end(true)` 前执行 `flush()`；返回 `false` 时会记录 `pre_reboot_config_flush_failed`、中止 Update 并返回失败，不会静默丢弃 pending 配置或留下待启动镜像。
+正式文件不存在时，可读取此前已提交值的 `.bak` 备份。未提交的 `/cfg_` 和各键的 `.tmp` 均忽略。新写入以临时文件验证后的一次原子替换为提交点。OTA 完成路径在 `Update.end(true)` 前执行 `flush()`；返回 `false` 时会记录 `pre_reboot_config_flush_failed`、中止 Update 并返回失败。
 
 ---
 
@@ -150,9 +149,10 @@ Esp8266BaseConfig::setIntDeferred("app_counter", cnt);
 ### WiFi 配网保存凭证（立即写入）
 
 ```cpp
-Esp8266BaseConfig::setStr(ESP8266BASE_CFG_KEY_WIFI_SSID, ssid);
-Esp8266BaseConfig::setStr(ESP8266BASE_CFG_KEY_WIFI_PASS, pass);
+Esp8266BaseWiFi::connect(ssid, pass);
 ```
+
+组合格式为 1 字节 SSID 长度标记、32 字节 SSID 槽和 0～63 字节密码。普通启动读取已有双文件凭证，不主动改写。`clearCredentials()` 提交空标记，旧密码文件随 `clearAll()` 清理。有过组合格式的换网或清除后，降级到仅支持双文件的固件需要重新配网。
 
 ### Deep sleep 前强制刷盘
 

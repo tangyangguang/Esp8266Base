@@ -14,6 +14,7 @@ bool Esp8266BaseConfig::_ready = false;
 bool Esp8266BaseConfig::_auditEnabled = false;
 bool Esp8266BaseConfig::_readAuditEnabled = false;
 uint32_t Esp8266BaseConfig::_lastDeferredFlushMs = 0;
+uint8_t Esp8266BaseConfig::_nextDeferred = 0;
 
 // ----------------------------------------------------------------------------
 // begin
@@ -24,6 +25,7 @@ bool Esp8266BaseConfig::begin() {
         _deferred[i].used = false;
     }
     _lastDeferredFlushMs = millis();
+    _nextDeferred = 0;
 
     if (!Esp8266BaseFilesystem::isReady()) {
         _ready = false;
@@ -49,36 +51,43 @@ bool Esp8266BaseConfig::_buildPath(const char* key, char* path, size_t pathLen) 
     return true;
 }
 
-bool Esp8266BaseConfig::_readRaw(const char* path, char* out, size_t len) {
-    char bak[ESP8266BASE_CFG_KEY_MAX + 11];
-    char tmp[ESP8266BASE_CFG_KEY_MAX + 11];
-    snprintf(bak, sizeof(bak), "%s.bak", path);
-    snprintf(tmp, sizeof(tmp), "%s.tmp", path);
-
-    if (!LittleFS.exists(path)) {
-        if (LittleFS.exists(bak)) {
-            LittleFS.rename(bak, path);
-        } else if (LittleFS.exists(tmp)) {
-            LittleFS.rename(tmp, path);
-        } else {
-            return false;
-        }
-    }
+bool Esp8266BaseConfig::_readRaw(const char* path, char* out, size_t len, bool complete) {
     File f = LittleFS.open(path, "r");
+    if (!f && !LittleFS.exists(path)) {
+        // A previous firmware could lose power between renaming the old
+        // committed value to .bak and installing the new one.
+        char bak[ESP8266BASE_CFG_KEY_MAX + 11];
+        snprintf(bak, sizeof(bak), "%s.bak", path);
+        f = LittleFS.open(bak, "r");
+    }
     if (!f) return false;
-    size_t n = f.readBytes(out, len - 1);
-    out[n] = '\0';
-    f.close();
+    const size_t size = f.size();
+    if (complete && size >= len) return false;
+    const size_t count = size < len ? size : len - 1;
+    if (count && f.read(reinterpret_cast<uint8_t*>(out), count) != static_cast<int>(count)) return false;
+    if (complete && memchr(out, '\0', count)) return false;
+    out[count] = '\0';
+    return true;
+}
+
+bool Esp8266BaseConfig::_fileMatches(const char* path, const char* value, size_t length) {
+    File f = LittleFS.open(path, "r");
+    if (!f || f.size() != length) return false;
+    uint8_t bytes[32];
+    for (size_t offset = 0; offset < length;) {
+        const size_t remaining = length - offset;
+        const size_t count = remaining < sizeof(bytes) ? remaining : sizeof(bytes);
+        if (f.read(bytes, count) != static_cast<int>(count) ||
+            memcmp(bytes, value + offset, count) != 0) return false;
+        offset += count;
+    }
     return true;
 }
 
 bool Esp8266BaseConfig::_writeRaw(const char* path, const char* value) {
-    char tmp[ESP8266BASE_CFG_KEY_MAX + 11];
-    char bak[ESP8266BASE_CFG_KEY_MAX + 11];
-    snprintf(tmp, sizeof(tmp), "%s.tmp", path);
-    snprintf(bak, sizeof(bak), "%s.bak", path);
-
-    LittleFS.remove(tmp);
+    // Config writes run serially in the main loop. The empty key is reserved
+    // for staging, so the filename fits even when the destination key is long.
+    const char* tmp = "/cfg_";
     File f = LittleFS.open(tmp, "w");
     if (!f) {
         ESP8266BASE_LOG_E_P("Cfg ", "open failed path=%s", tmp);
@@ -95,41 +104,21 @@ bool Esp8266BaseConfig::_writeRaw(const char* path, const char* value) {
         return false;
     }
 
-    char verify[ESP8266BASE_CFG_STR_MAX + 1] = "";
-    File vf = LittleFS.open(tmp, "r");
-    if (!vf) {
-        LittleFS.remove(tmp);
-        ESP8266BASE_LOG_E_P("Cfg ", "verify_open_failed path=%s", tmp);
-        return false;
-    }
-    size_t n = vf.readBytes(verify, sizeof(verify) - 1);
-    verify[n] = '\0';
-    vf.close();
-    if (strcmp(verify, value) != 0) {
+    if (!_fileMatches(tmp, value, expected)) {
         LittleFS.remove(tmp);
         ESP8266BASE_LOG_E_P("Cfg ", "verify_failed path=%s", tmp);
         return false;
     }
 
-    LittleFS.remove(bak);
-    bool hadOld = LittleFS.exists(path);
-    if (hadOld && !LittleFS.rename(path, bak)) {
-        LittleFS.remove(tmp);
-        ESP8266BASE_LOG_E_P("Cfg ", "backup_rename_failed path=%s backup=%s", path, bak);
-        return false;
-    }
+    // LittleFS commits rename-over-existing atomically, including power loss.
     if (!LittleFS.rename(tmp, path)) {
-        if (hadOld && LittleFS.exists(bak)) {
-            if (LittleFS.exists(path)) {
-                LittleFS.remove(path);
-            }
-            LittleFS.rename(bak, path);
-        }
         LittleFS.remove(tmp);
         ESP8266BASE_LOG_E_P("Cfg ", "commit_rename_failed tmp=%s path=%s", tmp, path);
         return false;
     }
-    LittleFS.remove(bak);
+    char bak[ESP8266BASE_CFG_KEY_MAX + 11];
+    snprintf(bak, sizeof(bak), "%s.bak", path);
+    if (LittleFS.exists(bak)) LittleFS.remove(bak);
     yield();   // Flash 写入后让出 CPU，给 SDK 喂狗
     return true;
 }
@@ -171,7 +160,10 @@ bool Esp8266BaseConfig::_enqueue(const char* key, int32_t iv, bool bv, uint8_t t
 }
 
 void Esp8266BaseConfig::_flushOne() {
-    for (int i = 0; i < ESP8266BASE_CFG_DEFERRED_SIZE; i++) {
+#if ESP8266BASE_CFG_DEFERRED_SIZE > 0
+    for (int scanned = 0; scanned < ESP8266BASE_CFG_DEFERRED_SIZE; ++scanned) {
+        const auto i = _nextDeferred;
+        _nextDeferred = (_nextDeferred + 1) % ESP8266BASE_CFG_DEFERRED_SIZE;
         if (_deferred[i].used) {
             char key[ESP8266BASE_CFG_KEY_MAX + 1];
             strncpy(key, _deferred[i].key, sizeof(key) - 1);
@@ -198,6 +190,7 @@ void Esp8266BaseConfig::_flushOne() {
             return;  // 每次最多刷 1 条
         }
     }
+#endif
 }
 
 bool Esp8266BaseConfig::_setStrInternal(const char* op, const char* key, const char* value) {
@@ -224,7 +217,7 @@ bool Esp8266BaseConfig::_setStrInternal(const char* op, const char* key, const c
     }
 
     char oldVal[ESP8266BASE_CFG_STR_MAX + 1] = "";
-    bool hadOld = _readRaw(path, oldVal, sizeof(oldVal));
+    bool hadOld = _readRaw(path, oldVal, sizeof(oldVal), true);
     bool changed = !hadOld || strcmp(oldVal, value) != 0;
     if (!changed) {
         if (_auditEnabled) {
