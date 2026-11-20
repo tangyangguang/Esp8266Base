@@ -19,17 +19,38 @@ prelude=r'''
 #define private public
 #include "Esp8266BaseMQTT.h"
 #undef private
-#define ESP8266BASE_LOG_W(...)
-#define ESP8266BASE_LOG_I(...)
+#define ESP8266BASE_LOG_W_P(...)
+#define ESP8266BASE_LOG_I_P(...)
 using namespace Esp8266BaseMQTTInternal;
-static uint32_t now=0;
+static uint32_t now=1, connectedAt=1, webLast=0;
 uint32_t millis() { return now; }
 static bool wifi=true, synced=true, transportOpen=false, transportSuccess=false;
-static unsigned calls=0, connects=0, recoveryFailures=0;
+static unsigned calls=0, connects=0, recoveryFailures=0, dnsQueries=0;
+static bool dnsOk=true;
+static size_t freeHeap=32768, maxBlock=16384;
 static int lastTlsCode=0;
 static bool permanentCertificateError(int) { return false; }
-struct Esp8266BaseWiFi { static bool isConnected() { return wifi; } static uint8_t radioResetCount() { return 0; } };
+struct Esp8266BaseWiFi {
+    static bool isConnected() { return wifi; }
+    static uint32_t connectedAtMs() { return connectedAt; }
+};
+struct Esp8266BaseWeb { static uint32_t lastActivityMs() { return webLast; } };
 struct Esp8266BaseNTP { static bool isSynced() { return synced; } };
+struct IPAddress { bool isSet() const { return dnsOk; } };
+struct FakeWifi {
+    int hostByName(const char*, IPAddress&, uint32_t timeout) {
+        assert(timeout == ESP8266BASE_MQTT_DNS_TIMEOUT_MS);
+        ++dnsQueries;
+        return dnsOk ? 1 : 0;
+    }
+} WiFi;
+struct FakeEsp {
+    size_t getFreeHeap() const { return freeHeap; }
+    size_t getMaxFreeBlockSize() const { return maxBlock; }
+} ESP;
+// Only model size-dependent admission. Target builds use actual BearSSL types.
+struct br_ssl_client_context { uint8_t bytes[2048]; };
+struct br_x509_minimal_context { uint8_t bytes[3072]; };
 Esp8266BaseMQTTPrepareCallback Esp8266BaseMQTT::_prepareCallback=nullptr;
 bool Esp8266BaseMQTT::_configured=true, Esp8266BaseMQTT::_begun=false;
 bool Esp8266BaseMQTT::_shutdownActive=false, Esp8266BaseMQTT::_reconnectRequested=false;
@@ -42,6 +63,7 @@ uint32_t Esp8266BaseMQTT::_recoveryStartedAt=0;
 uint8_t Esp8266BaseMQTT::_recoveryRadioResetBaseline=0;
 uint16_t Esp8266BaseMQTT::_recoveryFailureCount=0;
 Esp8266BaseMQTTRecoveryReport Esp8266BaseMQTT::_lastRecoveryReport={};
+char Esp8266BaseMQTT::_host[65]="test.invalid";
 char Esp8266BaseMQTT::_willTopic[129]="topic";
 const uint8_t* Esp8266BaseMQTT::_willPayload=nullptr;
 size_t Esp8266BaseMQTT::_willLength=0;
@@ -73,7 +95,20 @@ int main() {
     wifi=false; M::handle(); assert(!calls && !connects);
     wifi=true; synced=false; M::handle(); assert(!calls && !connects);
     synced=true; M::_connectAttemptsEnabled=false; M::handle(); assert(!calls && !connects);
-    M::_connectAttemptsEnabled=true; M::handle(); assert(calls==1 && connects==1 && recoveryFailures==1);
+    M::_connectAttemptsEnabled=true; M::handle(); assert(!calls && !connects && !dnsQueries);
+    now=connectedAt+ESP8266BASE_MQTT_LINK_STABLE_MS;
+    webLast=now;
+    M::handle(); assert(!calls && !connects && !dnsQueries);
+    now+=3000;
+    dnsOk=false;
+    M::handle(); assert(dnsQueries==1 && !calls && !connects && recoveryFailures==1 && !M::_attemptCount);
+    M::handle(); assert(dnsQueries==1); // DNS failure backs off.
+    dnsOk=true; now=M::_retryAt; freeHeap=1024;
+    M::handle(); assert(dnsQueries==2 && calls==1 && !connects && recoveryFailures==1 && !M::_attemptCount);
+    now=M::_retryAt; freeHeap=32768; maxBlock=1024;
+    M::handle(); assert(dnsQueries==3 && calls==2 && !connects && recoveryFailures==1 && !M::_attemptCount);
+    now=M::_retryAt; maxBlock=16384; calls=0; recoveryFailures=0;
+    M::handle(); assert(calls==1 && connects==1 && recoveryFailures==1 && M::_attemptCount==1);
     assert(M::_willPayload==bytes && M::_willLength==1 && bytes[0]==1 && !strcmp(M::_willTopic,"topic"));
     M::handle(); assert(calls==1); // retry not due
     now=M::_retryAt; M::handle(); assert(calls==2 && connects==2 && M::_willLength==2);
@@ -98,7 +133,7 @@ with tempfile.TemporaryDirectory(prefix='esp8266-mqtt-prepare-') as temp:
         'bool Esp8266BaseMQTT::_isDue(', 'const char* Esp8266BaseMQTT::lastDisconnectReasonName()'])+main)
     subprocess.run(['c++','-std=c++11','-Wall','-Wextra','-Werror','-I',str(ROOT/'src'),
         '-I',str(ROOT/'tools/native_record_store'),'-DESP8266BASE_USE_MQTT=1',
-        '-DESP8266BASE_USE_NTP=1','-DESP8266BASE_USE_WEB=0','-DESP8266BASE_USE_JOURNAL=0',
+        '-DESP8266BASE_USE_NTP=1','-DESP8266BASE_USE_WEB=1','-DESP8266BASE_USE_JOURNAL=0',
         str(directory/'test.cpp'),'-o',str(directory/'test')],check=True)
     subprocess.run([str(directory/'test')],check=True)
 print('Production MQTT prepare and handle gates: retries, rejection, bounds and borrowing passed')
