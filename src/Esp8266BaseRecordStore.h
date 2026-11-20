@@ -14,8 +14,10 @@ enum class Esp8266BaseRecordStoreResult : uint8_t {
     OK, NOT_READY, NOT_FOUND, INVALID_ARGUMENT, CONFIG_MISMATCH,
     CORRUPT, IO_ERROR, FULL, FS_RESERVE, PAUSED, ID_EXHAUSTED
 };
+enum class Esp8266BaseRecordOrder : uint8_t { OLDEST_FIRST, NEWEST_FIRST };
 class Esp8266BaseRecordStore {
 public:
+    using Visitor = bool (*)(uint64_t id, const uint8_t* payload, void* context);
     static bool begin(const Esp8266BaseRecordStoreConfig& config);
     // 唯一破坏性入口：清除 /eb_records 下本模块文件；新世代由调用方提供，非零16B。
     static bool rebuild(const Esp8266BaseRecordStoreConfig& config, const uint8_t generation[16]);
@@ -26,6 +28,10 @@ public:
     static bool readNext(uint64_t afterId, uint64_t& id, uint8_t* payload, size_t capacity);
     // 最大的id < beforeId，自动跨空洞；从UINT64_MAX开始可逆序查询。
     static bool readPrevious(uint64_t beforeId, uint64_t& id, uint8_t* payload, size_t capacity);
+    // 从排除的边界向指定方向遍历，每段只打开一次，逐条校验。
+    // 正常读完或 visitor 返回 false 均成功。visitor 不得重入 Store 或保留 payload 指针。
+    static bool visitFrom(uint64_t boundary, Esp8266BaseRecordOrder order,
+                          uint8_t* payload, size_t capacity, Visitor visitor, void* context);
     static bool releaseThrough(uint64_t id); // RAM 水位；调用者保证此前事实已被确认
     static bool checkpoint();               // 无变化不写；轮转前自动保存
     static void prepareMaintenance();       // 检查点失败可诊断，但仍暂停写入以允许恢复动作

@@ -32,7 +32,9 @@ struct File {
     void flush() {} void close() { valid=false; }
 };
 struct FakeLittleFS {
-    bool info(FSInfo& info) { info={1024*1024,1024*1024-availableBytes}; return true; }
+    unsigned readOpens=0;
+    unsigned infoCalls=0;
+    bool info(FSInfo& info) { ++infoCalls; info={1024*1024,1024*1024-availableBytes}; return true; }
     bool exists(const char* p) { return std::string(p)=="/eb_records" || disk.count(p); }
     bool mkdir(const char*) { return true; }
     bool remove(const char* p) { return denyRemove==p ? false : disk.erase(p)>0; }
@@ -41,6 +43,7 @@ struct FakeLittleFS {
         disk[b]=disk[a]; disk.erase(a); return true;
     }
     File open(const char* path,const char* mode) {
+        if (mode[0]=='r') ++readOpens;
         File f; f.path=path;
         if(mode[0]=='w') disk[path].clear();
         if(mode[0]=='a' && !disk.count(path)) disk[path]={};

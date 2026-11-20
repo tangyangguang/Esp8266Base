@@ -22,6 +22,7 @@
 | `readById(id, buffer, capacity)` | 只按最多 8 个段元数据定位，再直接 seek 固定槽，校验 CRC；缓冲至少 payloadBytes。失败时缓冲可能已部分修改，不可使用。 |
 | `readNext(afterId, id, buffer, capacity)` | 返回最小的物理 ID > afterId，自动跨空洞；没有数据返回 NOT_FOUND、id=0。包括已释放但尚未回收的数据。 |
 | `readPrevious(beforeId, id, buffer, capacity)` | 返回最大物理ID < beforeId，跨空洞；从UINT64_MAX开始逆序读取。最多检查8段元数据，不增加页面缓存。 |
+| `visitFrom(boundary, order, buffer, capacity, visitor, context)` | 从排除的物理 ID 边界开始顺序或逆序遍历。每个经过的段只打开一次，每条仍校验 CRC。遍历到末尾或 visitor 返回 false 均为成功。回调期间段文件仍打开，不得重入 Store 或保留 payload 指针。 |
 | `releaseThrough(id)` | 调用者保证所有不大于 id 的事实已获业务确认；只推进 RAM 水位，不写 Flash；不得大于已知最新记录，重复/较小值幂等。 |
 | `checkpoint()` | 仅释放水位变化才写元数据；轮转前总会保存水位和下段 ID 预留。无变化不写。 |
 | `prepareMaintenance()` | 先尝试检查点，再暂停 Store 的读写、begin/rebuild/release/checkpoint。失败记录在 maintenanceResult，仍允许安全恢复动作。重复调用幂等。 |

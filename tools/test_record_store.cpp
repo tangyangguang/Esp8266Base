@@ -14,6 +14,7 @@ void Esp8266BaseLog::log(uint8_t,const char*,const char*,...) {}
 void Esp8266BaseLog::log_P(uint8_t,const char*,PGM_P,...) {}
 using Store=Esp8266BaseRecordStore;
 using R=Esp8266BaseRecordStoreResult;
+using Order=Esp8266BaseRecordOrder;
 Esp8266BaseRecordStoreConfig config={8,2,2,8192};
 uint8_t generation[16]={1}, payload[8]={42}, output[256];
 void reset() {
@@ -26,7 +27,9 @@ int main() {
     reset(); uint64_t id=0;
     disk["/app/data"]={1,2,3};
     assert(!Store::rebuild(config,generation) && Store::lastResult()==R::INVALID_ARGUMENT);
+    LittleFS.infoCalls=0;
     for (uint64_t i=1;i<=4;++i) { payload[0]=i; assert(Store::append(payload,8,id) && id==i); }
+    assert(LittleFS.infoCalls==4); // Exactly one reserve scan per append, including rotation.
     assert(!Store::append(payload,8,id) && id==0 && Store::lastResult()==R::FULL);
     assert(!Store::releaseThrough(5));
     assert(Store::releaseThrough(2));
@@ -39,6 +42,17 @@ int main() {
     assert(Store::readPrevious(id,id,output,sizeof(output)) && id==4);
     assert(Store::readPrevious(3,id,output,sizeof(output))==false && id==0);
     assert(Store::readPrevious(0,id,output,sizeof(output))==false && id==0);
+    std::vector<uint64_t> visited;
+    const auto collect=[](uint64_t id,const uint8_t*,void* context) {
+        static_cast<std::vector<uint64_t>*>(context)->push_back(id);
+        return true;
+    };
+    LittleFS.readOpens=0;
+    assert(Store::visitFrom(UINT64_MAX,Order::NEWEST_FIRST,output,sizeof(output),collect,&visited));
+    assert(visited==std::vector<uint64_t>({5,4,3}) && LittleFS.readOpens==2);
+    visited.clear(); LittleFS.readOpens=0;
+    assert(Store::visitFrom(2,Order::OLDEST_FIRST,output,sizeof(output),collect,&visited));
+    assert(visited==std::vector<uint64_t>({3,4,5}) && LittleFS.readOpens==2);
     assert(Store::begin(config)); assert(Store::releasedThrough()==2);
     uint8_t restored[16]; assert(Store::copyGeneration(restored) && !memcmp(restored,generation,16));
     auto wrong=config; wrong.payloadBytes=9;
@@ -46,6 +60,8 @@ int main() {
     assert(Store::begin(config));
     assert(Store::releaseThrough(3)); denyRename="/eb_records/meta";
     Store::prepareMaintenance(); assert(Store::isPaused() && Store::maintenanceResult()==R::IO_ERROR);
+    assert(!Store::visitFrom(0,Order::OLDEST_FIRST,output,sizeof(output),collect,&visited) &&
+           Store::lastResult()==R::PAUSED);
     assert(!Store::append(payload,8,id) && Store::lastResult()==R::PAUSED);
     assert(!Store::begin(config) && Store::lastResult()==R::PAUSED);
     Store::resumeAfterMaintenance(); denyRename.clear(); assert(Store::begin(config));
@@ -66,6 +82,10 @@ int main() {
         assert(Store::append(payload,8,id)); assert(id==uint64_t(cut ? 3 : 2));
     }
     // Any bit corruption of a complete record is fail-closed, including its CRC.
+    disk=base; assert(Store::begin(config));
+    disk["/eb_records/s0"][48]^=0x80; visited.clear();
+    assert(!Store::visitFrom(0,Order::OLDEST_FIRST,output,sizeof(output),collect,&visited));
+    assert(visited.empty() && Store::lastResult()==R::CORRUPT && !Store::isReady());
     for(size_t byte=48;byte<60;++byte) {
         disk=base; disk["/eb_records/s0"][byte]^=0x80;
         assert(!Store::begin(config) && Store::lastResult()==R::CORRUPT);

@@ -19,6 +19,7 @@ struct StoreState {
 static StoreState store = {};
 static_assert(sizeof(StoreState) <= 256, "Record Store metadata budget exceeded");
 constexpr size_t META_BYTES = 64, SEGMENT_BYTES = 48;
+constexpr uint32_t FILESYSTEM_COMMIT_HEADROOM = 4096;
 const char* const META = "/eb_records/meta";
 const char* const META_TMP = "/eb_records/meta.tmp";
 const char* const SEGMENT_TMP = "/eb_records/segment.tmp";
@@ -68,7 +69,6 @@ bool writeFile(const char* path, const uint8_t* bytes, size_t size) {
     f.close(); return ok;
 }
 bool saveMeta(uint64_t nextFirst) {
-    if (!spaceFor(4096)) return false;
     uint8_t bytes[META_BYTES]={};
     memcpy(bytes,"EBR1",4); put(bytes+4,1,2);
     put(bytes+6,store.config.payloadBytes,2); put(bytes+8,store.config.recordsPerSegment,2);
@@ -96,6 +96,32 @@ bool verifyRecord(File& f, uint64_t id, uint8_t* payload) {
     }
     return exact(f,checksum,4) && get(checksum,4)==uint32_t(~value);
 }
+
+int nearestSegment(uint64_t boundary, bool reverse, uint64_t& id) {
+    int selected = -1;
+    id = 0;
+    for (uint8_t i = 0; i < store.config.segmentCount; ++i) {
+        const Segment& segment = store.segments[i];
+        if (!segment.count) continue;
+        const uint64_t last = segment.first + segment.count - 1;
+        if (reverse ? boundary <= segment.first : boundary >= last) continue;
+        const uint64_t candidate = reverse
+            ? (boundary <= last ? boundary - 1 : last)
+            : (boundary < segment.first ? segment.first : boundary + 1);
+        if (selected < 0 || (reverse ? candidate > id : candidate < id)) {
+            id = candidate;
+            selected = i;
+        }
+    }
+    return selected;
+}
+
+bool readRecord(File& file, uint64_t first, uint64_t id, uint8_t* payload) {
+    const size_t offset = SEGMENT_BYTES + size_t(id - first) * (store.config.payloadBytes + 4);
+    if (!file || !file.seek(offset, SeekSet)) return fail(Result::IO_ERROR, true);
+    return verifyRecord(file, id, payload) || fail(Result::CORRUPT, true);
+}
+
 int newestSegment() {
     int newest=-1;
     for (uint8_t i=0;i<store.config.segmentCount;++i)
@@ -121,6 +147,8 @@ bool rotate(int& active) {
     if (target<0) return fail(Result::FULL);
     const uint64_t first=store.nextFirst;
     if (first>UINT64_MAX-store.config.recordsPerSegment) return fail(Result::ID_EXHAUSTED);
+    // The caller already checked payload + commit headroom. No storage
+    // changes occur between that check and this metadata commit.
     // Persist both release protection and reserved ID range BEFORE replacing an old segment.
     if (!saveMeta(first+store.config.recordsPerSegment)) return false;
     uint8_t bytes[SEGMENT_BYTES]={};
@@ -202,7 +230,7 @@ bool Esp8266BaseRecordStore::rebuild(const Esp8266BaseRecordStoreConfig& config,
         char path[24]; segmentPath(i,path);
         if (LittleFS.exists(path) && !LittleFS.remove(path)) return fail(Result::IO_ERROR);
     }
-    if (!saveMeta(1)) return false;
+    if (!spaceFor(FILESYSTEM_COMMIT_HEADROOM) || !saveMeta(1)) return false;
     store.ready=true; return success();
 }
 bool Esp8266BaseRecordStore::append(const uint8_t* payload, size_t length, uint64_t& id) {
@@ -210,7 +238,7 @@ bool Esp8266BaseRecordStore::append(const uint8_t* payload, size_t length, uint6
     if (store.paused) return fail(Result::PAUSED);
     if (!store.ready) return fail(Result::NOT_READY);
     if (!payload || length!=store.config.payloadBytes) return fail(Result::INVALID_ARGUMENT);
-    if (!spaceFor(uint32_t(length)+4096)) return false;
+    if (!spaceFor(uint32_t(length)+FILESYSTEM_COMMIT_HEADROOM)) return false;
     int active=newestSegment();
     if (active<0 || store.segments[active].sealed || store.segments[active].count==store.config.recordsPerSegment)
         if (!rotate(active)) return false;
@@ -236,10 +264,7 @@ bool Esp8266BaseRecordStore::readById(uint64_t id, uint8_t* payload, size_t capa
         const Segment& s=store.segments[i];
         if (!s.first || id<s.first || id-s.first>=s.count) continue;
         char path[24]; segmentPath(i,path); File f=LittleFS.open(path,"r");
-        const size_t offset=SEGMENT_BYTES+size_t(id-s.first)*(store.config.payloadBytes+4);
-        if (!f || !f.seek(offset,SeekSet)) return fail(Result::IO_ERROR,true);
-        if (!verifyRecord(f,id,payload)) return fail(Result::CORRUPT,true);
-        return success();
+        return readRecord(f,s.first,id,payload) && success();
     }
     return fail(Result::NOT_FOUND);
 }
@@ -249,13 +274,7 @@ bool Esp8266BaseRecordStore::readNext(uint64_t afterId, uint64_t& id, uint8_t* p
     if (!store.ready) return fail(Result::NOT_READY);
     if (!payload || capacity<store.config.payloadBytes) return fail(Result::INVALID_ARGUMENT);
     uint64_t next=0;
-    for (uint8_t i=0;i<store.config.segmentCount;++i) {
-        const Segment& s=store.segments[i];
-        if (!s.count || afterId>=s.first+s.count-1) continue;
-        const uint64_t candidate=afterId<s.first ? s.first : afterId+1;
-        if (!next || candidate<next) next=candidate;
-    }
-    if (!next) return fail(Result::NOT_FOUND);
+    if (nearestSegment(afterId,false,next)<0) return fail(Result::NOT_FOUND);
     if (!readById(next,payload,capacity)) return false;
     id=next; return true;
 }
@@ -266,16 +285,37 @@ bool Esp8266BaseRecordStore::readPrevious(uint64_t beforeId, uint64_t& id,
     if (!store.ready) return fail(Result::NOT_READY);
     if (!payload || capacity<store.config.payloadBytes) return fail(Result::INVALID_ARGUMENT);
     uint64_t previous=0;
-    for (uint8_t i=0;i<store.config.segmentCount;++i) {
-        const Segment& s=store.segments[i];
-        if (!s.count || beforeId<=s.first) continue;
-        const uint64_t last=s.first+s.count-1;
-        const uint64_t candidate=beforeId<=last ? beforeId-1 : last;
-        if (candidate>previous) previous=candidate;
-    }
-    if (!previous) return fail(Result::NOT_FOUND);
+    if (nearestSegment(beforeId,true,previous)<0) return fail(Result::NOT_FOUND);
     if (!readById(previous,payload,capacity)) return false;
     id=previous; return success();
+}
+
+bool Esp8266BaseRecordStore::visitFrom(uint64_t boundary, Esp8266BaseRecordOrder order,
+                                     uint8_t* payload, size_t capacity, Visitor visitor, void* context) {
+    if (store.paused) return fail(Result::PAUSED);
+    if (!store.ready) return fail(Result::NOT_READY);
+    if (!payload || capacity < store.config.payloadBytes || !visitor)
+        return fail(Result::INVALID_ARGUMENT);
+    const bool reverse = order == Esp8266BaseRecordOrder::NEWEST_FIRST;
+    for (;;) {
+        uint64_t id;
+        const int index = nearestSegment(boundary, reverse, id);
+        if (index < 0) return success();
+
+        const Segment& segment = store.segments[index];
+        const uint64_t end = reverse ? segment.first : segment.first + segment.count - 1;
+        char path[24];
+        segmentPath(index, path);
+        File file = LittleFS.open(path, "r");
+        for (;;) {
+            if (!readRecord(file, segment.first, id, payload)) return false;
+            if (!visitor(id, payload, context)) return success();
+            if (id == end) break;
+            if (reverse) --id;
+            else ++id;
+        }
+        boundary = end;
+    }
 }
 bool Esp8266BaseRecordStore::releaseThrough(uint64_t id) {
     if (store.paused) return fail(Result::PAUSED);
@@ -292,7 +332,8 @@ bool Esp8266BaseRecordStore::releaseThrough(uint64_t id) {
 bool Esp8266BaseRecordStore::checkpoint() {
     if (store.paused) return fail(Result::PAUSED);
     if (!store.ready) return fail(Result::NOT_READY);
-    return store.released==store.savedRelease ? success() : saveMeta(store.nextFirst);
+    return store.released==store.savedRelease ? success()
+        : spaceFor(FILESYSTEM_COMMIT_HEADROOM) && saveMeta(store.nextFirst);
 }
 void Esp8266BaseRecordStore::prepareMaintenance() {
     if (store.paused) return;
