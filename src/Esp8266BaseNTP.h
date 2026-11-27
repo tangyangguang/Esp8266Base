@@ -43,15 +43,6 @@
 #define ESP8266BASE_NTP_SERVER_3 ""
 #endif
 
-// Optional alternate endpoints operated by the respective primary provider.
-// Empty means retry the original name. Each provider still supplies one sample.
-#ifndef ESP8266BASE_NTP_SERVER_1_RETRY
-#define ESP8266BASE_NTP_SERVER_1_RETRY ""
-#endif
-#ifndef ESP8266BASE_NTP_SERVER_2_RETRY
-#define ESP8266BASE_NTP_SERVER_2_RETRY ""
-#endif
-
 class Esp8266BaseNTP {
 public:
     // 配置时区/拒绝 DHCP 时间源；WiFi 每次（重）连接调用。已获可信时间后
@@ -78,6 +69,8 @@ public:
     static bool     hasMeasuredUncertainty();
     static uint32_t lastSyncRttMs();
     static uint16_t estimatedUncertaintyMs();
+    static const char* lastFailure();
+    static uint8_t lastFailureSource();   // 1/2 for a specific source, 0 for the pair/socket
 
 private:
     enum class Mode : uint8_t { ACQUIRE = 0, VERIFY = 1 };
@@ -93,7 +86,6 @@ private:
     static bool     _refreshResolverAfterReconnect; // 1B：VERIFY 网络失败，下次重连重解析
     static uint8_t  _mode;           // 1B：Mode
     static uint8_t  _serverIndex;    // 1B：当前等待的源 0/1
-    static uint8_t  _selectedRetrySources; // 1B：获信轮次中使用备用域名的源
     static uint8_t  _attempts;       // 1B：采集失败退避计数
     static uint16_t _estimatedUncertaintyMs; // 2B：一致窗，不伪装硬上界
     static uint32_t _startedMs;      // 4B：本次 begin 时间
@@ -111,8 +103,8 @@ private:
     static void _finishAcquire(uint32_t now);
     static void _finishVerify(uint32_t now);
     static void _retryOrAbort(uint32_t now, uint8_t index, const char* reason);
-    static void _abortCycle(uint32_t now, const char* reason);
-    static const char* _serverName(uint8_t index, bool retry);
+    static void _abortCycle(uint32_t now, const char* reason, uint8_t source = 0);
+    static const char* _serverName(uint8_t index);
 
     static void _finishSync(time_t t);
     static const char* _timeStr();

@@ -37,7 +37,6 @@ bool     Esp8266BaseNTP::_activityActive = false;
 bool     Esp8266BaseNTP::_refreshResolverAfterReconnect = false;
 uint8_t  Esp8266BaseNTP::_mode = static_cast<uint8_t>(Mode::ACQUIRE);
 uint8_t  Esp8266BaseNTP::_serverIndex = 0;
-uint8_t  Esp8266BaseNTP::_selectedRetrySources = 0;
 uint8_t  Esp8266BaseNTP::_attempts = 0;
 uint16_t Esp8266BaseNTP::_estimatedUncertaintyMs = 0;
 uint32_t Esp8266BaseNTP::_startedMs = 0;
@@ -51,6 +50,9 @@ static WiFiUDP _ntpUdp;
 static IPAddress _serverIp[2];          // 启动期解析并缓存，运行期校验零 DNS
 static uint8_t _nonce[8];
 static core::Sample _sample[2];
+static const char* _lastFailure = "none";
+static const char* _rejectedReply = nullptr;
+static uint8_t _lastFailureSource = 0;
 static const uint16_t NTP_PORT = 123;
 static const uint16_t NTP_LOCAL_PORT = 2390;
 static const uint32_t NTP_RESPONSE_TIMEOUT_MS = 3000;
@@ -66,9 +68,6 @@ static const char NTP_S1[] PROGMEM = ESP8266BASE_NTP_SERVER_1;
 static const char NTP_S2[] PROGMEM = ESP8266BASE_NTP_SERVER_2;
 static const char NTP_S3[] PROGMEM = ESP8266BASE_NTP_SERVER_3;
 static const char* const NTP_SERVERS[] PROGMEM = { NTP_S1, NTP_S2, NTP_S3 };
-static const char NTP_S1_RETRY[] PROGMEM = ESP8266BASE_NTP_SERVER_1_RETRY;
-static const char NTP_S2_RETRY[] PROGMEM = ESP8266BASE_NTP_SERVER_2_RETRY;
-static const char* const NTP_RETRY_SERVERS[] PROGMEM = { NTP_S1_RETRY, NTP_S2_RETRY };
 
 // ----------------------------------------------------------------------------
 // begin — WiFi（重）连接后触发；设时区、拒绝 DHCP 时间源，幂等
@@ -155,7 +154,8 @@ void Esp8266BaseNTP::handle() {
             return;
         }
         if (now - _sentMs >= NTP_RESPONSE_TIMEOUT_MS)
-            _retryOrAbort(now, _serverIndex, "response_timeout");
+            _retryOrAbort(now, _serverIndex,
+                          _rejectedReply ? _rejectedReply : "response_timeout");
         return;
     }
 
@@ -198,7 +198,6 @@ void Esp8266BaseNTP::_startCycle(uint32_t now, Mode mode) {
     _mode = static_cast<uint8_t>(mode);
     _serverIndex = 0;
     _sourceRetried = false;
-    if (mode == Mode::ACQUIRE) _selectedRetrySources = 0;
     _sample[0] = core::Sample{};
     _sample[1] = core::Sample{};
     if (!_ntpUdp.begin(NTP_LOCAL_PORT)) {
@@ -208,14 +207,9 @@ void Esp8266BaseNTP::_startCycle(uint32_t now, Mode mode) {
     _requestServer(0);
 }
 
-const char* Esp8266BaseNTP::_serverName(uint8_t index, bool retry) {
+const char* Esp8266BaseNTP::_serverName(uint8_t index) {
     static char name[32];
     const char* server = reinterpret_cast<const char*>(pgm_read_ptr(&NTP_SERVERS[index]));
-    if (retry) {
-        const char* alternate = reinterpret_cast<const char*>(
-            pgm_read_ptr(&NTP_RETRY_SERVERS[index]));
-        if (pgm_read_byte(alternate) != 0) server = alternate;
-    }
     strncpy_P(name, server, sizeof(name) - 1);
     name[sizeof(name) - 1] = '\0';
     return name;
@@ -223,9 +217,8 @@ const char* Esp8266BaseNTP::_serverName(uint8_t index, bool retry) {
 
 void Esp8266BaseNTP::_requestServer(uint8_t index) {
     const bool verify = static_cast<Mode>(_mode) == Mode::VERIFY;
-    const bool useRetryName = verify ? (_selectedRetrySources & (1U << index)) != 0
-                                     : _sourceRetried;
-    const char* server = _serverName(index, useRetryName);
+    const char* server = _serverName(index);
+    _rejectedReply = nullptr;
 
 #if ESP8266BASE_USE_WATCHDOG
     Esp8266BaseWatchdog::feed();
@@ -289,9 +282,11 @@ bool Esp8266BaseNTP::_pollResponse() {
     const uint8_t leap = (pkt[0] >> 6) & 0x03;
     const uint8_t stratum = pkt[1];
     const uint8_t index = _serverIndex;
-    if (remoteIp != _serverIp[index] || remotePort != NTP_PORT || mode != 4 ||
-        leap == 3 || stratum == 0 || stratum > 15 || ((pkt[0] >> 3) & 7) != 3 ||
-        !Esp8266BaseNTPInternal::matchesRequest(pkt, _nonce)) {
+    if (remoteIp != _serverIp[index] || remotePort != NTP_PORT ||
+        !Esp8266BaseNTPInternal::matchesRequest(pkt, _nonce)) return false;
+    if (mode != 4 || leap == 3 || stratum == 0 || stratum > 15 ||
+        ((pkt[0] >> 3) & 7) != 3) {
+        _rejectedReply = ((pkt[0] >> 3) & 7) != 3 ? "reply_version" : "reply_rejected";
         ESP8266BASE_LOG_W_P("NTP ", "ntp_packet_rejected remote=%s port=%u expected=%s mode=%u leap=%u stratum=%u",
                           remoteIp.toString().c_str(), static_cast<unsigned>(remotePort),
                           _serverIp[index].toString().c_str(), static_cast<unsigned>(mode),
@@ -302,8 +297,10 @@ bool Esp8266BaseNTP::_pollResponse() {
     const uint64_t receivedUs = Esp8266BaseNTPInternal::timestampMicros(pkt + 32);
     const uint64_t transmittedUs = Esp8266BaseNTPInternal::timestampMicros(pkt + 40);
     if (!(transmittedUs >= 1000000000ULL * 1000000ULL &&
-          (receivedUs == 0 || transmittedUs >= receivedUs)))
+          (receivedUs == 0 || transmittedUs >= receivedUs))) {
+        _rejectedReply = "reply_timestamp";
         return false;
+    }
 
     const uint32_t rttMs = now - _sentMs;
     const uint64_t rttUs = uint64_t(rttMs) * 1000ULL;
@@ -327,7 +324,6 @@ void Esp8266BaseNTP::_advanceOrFinish(uint32_t now) {
             _retryOrAbort(now, _serverIndex, "rtt_above_gate");
             return;
         }
-        if (_sourceRetried) _selectedRetrySources |= 1U << _serverIndex;
     }
     if (_serverIndex == 0) {
         _sourceRetried = false;
@@ -345,7 +341,8 @@ void Esp8266BaseNTP::_finishAcquire(uint32_t now) {
     const core::Verdict verdict =
         core::evaluateAcquisition(_sample[0], _sample[1], trustedAtB);
     if (verdict != core::Verdict::TRUSTED) {
-        _abortCycle(now, "sources_untrusted");
+        _abortCycle(now, _sample[0].serverIp4 == _sample[1].serverIp4
+                         ? "same_source_ip" : "sources_untrusted");
         return;
     }
 
@@ -360,6 +357,8 @@ void Esp8266BaseNTP::_finishAcquire(uint32_t now) {
     }
 
     _clockTrusted = true;
+    _lastFailure = "none";
+    _lastFailureSource = 0;
     _timeSuspect = false;
     _uncertaintyMeasured = true;
     _lastSyncRttMs = (uint32_t(_sample[0].rttMs) + _sample[1].rttMs) / 2U;
@@ -404,9 +403,11 @@ void Esp8266BaseNTP::_finishVerify(uint32_t now) {
 
 void Esp8266BaseNTP::_retryOrAbort(uint32_t now, uint8_t index, const char* reason) {
     if (static_cast<Mode>(_mode) != Mode::ACQUIRE || _sourceRetried) {
-        _abortCycle(now, reason);
+        _abortCycle(now, reason, index + 1);
         return;
     }
+    _lastFailure = reason;
+    _lastFailureSource = index + 1;
     // Leave any valid sample from the other source intact. Closing the socket
     // drops queued packets and the next request generates a fresh nonce.
     _sourceRetried = true;
@@ -416,10 +417,12 @@ void Esp8266BaseNTP::_retryOrAbort(uint32_t now, uint8_t index, const char* reas
     _retryPending = true;
     _nextActionMs = now + NTP_RETRY_DELAY_MS;
     ESP8266BASE_LOG_W_P("NTP ", "ntp_source_retry server=%s reason=%s",
-                      _serverName(index, true), reason);
+                      _serverName(index), reason);
 }
 
-void Esp8266BaseNTP::_abortCycle(uint32_t now, const char* reason) {
+void Esp8266BaseNTP::_abortCycle(uint32_t now, const char* reason, uint8_t source) {
+    _lastFailure = reason;
+    _lastFailureSource = source;
     _waiting = false;
     _retryPending = false;
     _ntpUdp.stop();  // 退避/失败期间不常驻监听，下轮 _startCycle 重新 begin
@@ -431,7 +434,8 @@ void Esp8266BaseNTP::_abortCycle(uint32_t now, const char* reason) {
         // 与服务器 IP 无关，不刷新。
         if (reason && (strcmp(reason, "dns_failed") == 0 ||
                        strcmp(reason, "send_failed") == 0 ||
-                       strcmp(reason, "response_timeout") == 0)) {
+                       strcmp(reason, "response_timeout") == 0 ||
+                       _rejectedReply == reason)) {
             _refreshResolverAfterReconnect = true;
         }
         _attempts = 0;
@@ -494,6 +498,9 @@ void Esp8266BaseNTP::_finishSync(time_t t) {
 bool Esp8266BaseNTP::isSynced() {
     return _clockTrusted;
 }
+
+const char* Esp8266BaseNTP::lastFailure() { return _lastFailure; }
+uint8_t Esp8266BaseNTP::lastFailureSource() { return _lastFailureSource; }
 
 bool Esp8266BaseNTP::hasMeasuredUncertainty() {
     return _clockTrusted && _uncertaintyMeasured;

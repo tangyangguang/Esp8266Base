@@ -63,7 +63,6 @@ using Ntp = Esp8266BaseNTP;
 constexpr uint32_t epoch = 1767225600;
 uint32_t now, tick;
 unsigned sent[3], lookups[3], clockWrites, randomCounter, failSecondDns;
-bool usedAlternate;
 timeval wallClock{};
 IPAddress peer;
 bool open, received;
@@ -82,7 +81,7 @@ void Esp8266BaseLog::log_P(uint8_t, const char*, PGM_P, ...) {}
 int FakeWiFi::hostByName(const char* name, IPAddress& ip, uint32_t timeout) {
     assert(timeout == 3000);
     const uint32_t source = strstr(name, "aliyun") ? 1 : 2;
-    if (strcmp(name, "ntp1.tencent.com") == 0) usedAlternate = true;
+    assert(strcmp(name, source == 1 ? "ntp.aliyun.com" : "ntp.tencent.com") == 0);
     ++lookups[source];
     if (source == 2 && failSecondDns) { --failSecondDns; return 0; }
     ip = IPAddress{source};
@@ -111,9 +110,9 @@ int WiFiUDP::read(uint8_t* data, size_t size) {
 }
 
 void pollAt(uint32_t ms) { now = ms; Ntp::handle(); }
-void respond(bool oldNonce = false) {
+void respond(bool oldNonce = false, uint8_t version = 3) {
     memset(rx, 0, sizeof(rx));
-    rx[0] = 0x1c;
+    rx[0] = (version << 3) | 4;
     rx[1] = 2;
     memcpy(rx + 24, oldNonce ? lastNonce : tx + 40, 8);
     const uint32_t seconds = epoch + now / 1000 + 2208988800U;
@@ -154,6 +153,8 @@ int main(int argc, char** argv) {
     if (strcmp(scenario, "missing") == 0) {
         pollAt(4100);
         assert(!open && !Ntp::isSynced());
+        assert(strcmp(Ntp::lastFailure(), "response_timeout") == 0);
+        assert(Ntp::lastFailureSource() == 2);
         pollAt(5099);
         assert(sent[2] == 1);
         pollAt(6100);
@@ -177,7 +178,7 @@ int main(int argc, char** argv) {
     if (strcmp(scenario, "dns") == 0) {
         assert(lookups[2] == 1 && sent[2] == 0 && !open);
         pollAt(2100);
-        assert(lookups[2] == 2 && sent[1] == 1 && sent[2] == 1 && usedAlternate);
+        assert(lookups[2] == 2 && sent[1] == 1 && sent[2] == 1);
         now = 2200;
         respond();
         checkClock();
@@ -188,10 +189,19 @@ int main(int argc, char** argv) {
         respond();
         assert(!open && !Ntp::isSynced());
         pollAt(2601);
-        assert(sent[1] == 1 && sent[2] == 2 && usedAlternate);
+        assert(sent[1] == 1 && sent[2] == 2);
         now = 2701;
         respond();
         checkClock();
+        return 0;
+    }
+    if (strcmp(scenario, "reply_version") == 0) {
+        now = 1200;
+        respond(false, 4);
+        assert(!Ntp::isSynced());
+        pollAt(4100);
+        assert(strcmp(Ntp::lastFailure(), "reply_version") == 0);
+        assert(Ntp::lastFailureSource() == 2);
         return 0;
     }
 
@@ -199,7 +209,7 @@ int main(int argc, char** argv) {
     pollAt(4100);
     assert(!open && clockWrites == 0);
     pollAt(5100);
-    assert(sent[1] == 1 && sent[2] == 2 && usedAlternate);
+    assert(sent[1] == 1 && sent[2] == 2);
     assert(memcmp(lastNonce, tx + 40, sizeof(lastNonce)) != 0);
     now = 5190;
     respond(true); // A late reply for the old nonce cannot establish trust.
@@ -216,11 +226,10 @@ int main(int argc, char** argv) {
         assert(Ntp::isSynced() && clockWrites == 1 && !open);
         Ntp::reset();
         Ntp::begin();
-        usedAlternate = false;
         pollAt(10300);
         now = 10400;
         respond();
-        assert(lookups[2] == 3 && sent[2] == 4 && usedAlternate);
+        assert(lookups[2] == 3 && sent[2] == 4);
         assert(Ntp::isSynced() && clockWrites == 1);
     }
 }
@@ -236,12 +245,13 @@ with tempfile.TemporaryDirectory() as work:
     driver = Path(sys.argv[1]) if len(sys.argv) > 1 else ROOT / "src/Esp8266BaseNTP.cpp"
     subprocess.run(
         ["c++", "-std=c++17", "-DESP8266BASE_USE_NTP=1", "-DESP8266BASE_USE_WATCHDOG=0",
-         '-DESP8266BASE_NTP_SERVER_2_RETRY="ntp1.tencent.com"',
          "-I", work, "-I", str(driver.parent), "-I", str(ROOT / "src"),
          str(driver), str(case), "-o", str(binary)],
         check=True,
     )
-    scenarios = sys.argv[2:] or ("loss", "dns", "clock", "missing", "pause", "slow", "verify")
+    scenarios = sys.argv[2:] or (
+        "loss", "dns", "clock", "missing", "pause", "slow", "verify", "reply_version",
+    )
     for scenario in scenarios:
         subprocess.run([str(binary), scenario], check=True)
     print("NTP driver passed:", ", ".join(scenarios))

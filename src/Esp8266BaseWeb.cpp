@@ -1867,6 +1867,12 @@ void Esp8266BaseWeb::_handleHealth() {
     json.signedNumber("wifiRssi", Esp8266BaseWiFi::isConnected() ? Esp8266BaseWiFi::rssi() : 0);
     json.text("ip", ip);
     json.text("ntp", ntpState);
+#if ESP8266BASE_USE_NTP
+    if (!Esp8266BaseNTP::isSynced()) {
+        json.text("ntpLastFailure", Esp8266BaseNTP::lastFailure());
+        json.number("ntpFailureSource", Esp8266BaseNTP::lastFailureSource());
+    }
+#endif
     json.number("wifiAttempt", Esp8266BaseWiFi::attemptCount());
     json.number("wifiRadioReset", Esp8266BaseWiFi::radioResetCount());
     json.text("mqtt", mqttState);

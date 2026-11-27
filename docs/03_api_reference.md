@@ -990,7 +990,6 @@ void loop() {
 | `ESP8266BASE_NTP_TIMEZONE` | `28800` | 时区偏移秒（UTC+8 = 8×3600） |
 | `ESP8266BASE_NTP_SYNC_INTERVAL` | `3600` | NTP 重新同步间隔（秒） |
 | `ESP8266BASE_NTP_SERVER_1..2` | ntp.aliyun.com / ntp.tencent.com | 双源一致才设钟，必须解析到不同 IP |
-| `ESP8266BASE_NTP_SERVER_1_RETRY` / `ESP8266BASE_NTP_SERVER_2_RETRY` | 空串 | 冷启动重试使用对应服务商的备用域名，空串则重试原域名 |
 | `ESP8266BASE_NTP_SERVER_3` | 空串 | 预留，默认不参与信任判定 |
 | `ESP8266BASE_WDT_TIMEOUT_MS` | `2500` | 看门狗超时毫秒 |
 | `ESP8266BASE_CFG_DEFERRED_SIZE` | `4` | deferred 写入队列长度 |
