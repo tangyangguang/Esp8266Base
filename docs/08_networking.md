@@ -218,21 +218,21 @@ mdns_started host=esp8266base-full.local service=http tcp_port=80
 设备**不启动 lwIP 系统 SNTP**（不调用 `configTime`/`sntp_init`），并显式 `sntp_servermode_dhcp(0)` 拒绝现场路由器经 DHCP option 42 下发的时间源；自研硬化 UDP 客户端是唯一设钟权威。WiFi STA 每次连接后触发：
 
 ```text
-ntp_client_started timezone=UTC-8 servers=ntp.aliyun.com,ntp.tencent.com set_clock=dual_source_consensus dhcp_ntp=off trusted=no
+ntp_client_started timezone=UTC-8 sources=2 set_clock=dual_source_consensus dhcp_ntp=off trusted=no
 ntp_request server=ntp.aliyun.com ip=203.107.1.1 index=0 mode=acquire
 ntp_request server=ntp.tencent.com ip=120.132.0.9 index=1 mode=acquire
-ntp_trusted rtt0=42ms rtt1=38ms agree=250ms
+ntp_trusted source_mask=3 agree=250ms
 time_synchronized actual_time=2026-10-27 14:32:10 uptime_ms=5846 boot_time=2026-10-27 14:32:04
 log_timestamp_mode=absolute_datetime
 ```
 
 `time_synchronized` 给出实际时间、启动毫秒和推算的本次启动时间，用于把对时前的 `millis()` 日志换算为实际日期时间。
 
-**设钟门（fail-closed）**：两个钉死权威源必须同时满足才采信——解析到不同 IPv4、各自 RTT ≤ 500ms、时间值落在 2023..2035 合理年份窗、按本地单调钟归一到同一接收时刻后差值在一致窗 `(RTTa+RTTb)/4 + 100ms`（下限 250ms）内。任一不满足（单源快/慢、同一 IP、高延迟、垃圾年份）就丢弃整批并按 2s→60s 有界退避重新采集，期间 `isSynced()` 为 false、MQTT/TLS 不放行；本地定时与 15 分钟安全上限不依赖墙钟，继续工作。每个源只接受当前等待服务器的响应，校验来源 IP、端口 123、server mode、stratum 和 leap indicator；无关 UDP 包记录 `ntp_packet_rejected` 并丢弃。有效响应解析 receive/transmit 的秒与 32 位小数，结合本地单调 RTT 和服务端处理时间估算单程延迟。
+**设钟门（fail-closed）**：从编译指定的来源中，必须有两个合格来源一致才采信——解析到不同 IPv4、各自 RTT ≤ 500ms、时间值落在 2023..2035 合理年份窗、按本地单调钟归一到同一接收时刻后差值在一致窗 `(RTTa+RTTb)/4 + 100ms`（下限 250ms）内。默认两源；终端可明确配置第三个独立来源。前两源一致立即结束，首对未成立时检查第三源与同轮可用样本。没有合格组合才按 2s→60s 有界退避重新采集，期间 `isSynced()` 为 false、MQTT/TLS 不放行；本地定时与 15 分钟安全上限不依赖墙钟，继续工作。每个源只接受当前等待服务器的响应，校验来源 IP、端口 123、server mode、stratum 和 leap indicator；无关 UDP 包记录 `ntp_packet_rejected` 并丢弃。有效响应解析 receive/transmit 的秒与 32 位小数，结合本地单调 RTT 和服务端处理时间估算单程延迟。
 
-**有界同步 DNS 与冷启动重试**：域名解析统一走 3s 上界的 `hostByName(name,ip,3000)`（`NTP_DNS_TIMEOUT_MS`）。每轮主循环至多发起一次解析，单轮 NTP 段在看门狗 8s 记账内。冷启动采集中，每个源遇到 DNS、发送失败、UDP 应答超时或 RTT 超过门限，释放 UDP 并间隔至少 1s 重试一次。同轮另一源的样本保留，迟到回复仍须匹配本次请求的随机标识。重试使用该源原域名。未同步时，`/health` 的 `ntpLastFailure` 和 `ntpFailureSource` 分别记录最近失败类型及源序号（1、2 或整轮失败时为 0）。重试耗尽进入整轮退避。运行期校验继续按正常周期调度。
+**有界同步 DNS 与冷启动重试**：域名解析统一走 3s 上界的 `hostByName(name,ip,3000)`（`NTP_DNS_TIMEOUT_MS`）。每轮主循环至多发起一次解析，单轮 NTP 段在看门狗 8s 记账内。双源模式的冷启动对单源传输失败或高 RTT 保留一次同名重试。三源模式每轮每个候选最多请求一次，传输失败后在下一轮主循环推进。第三源可用 `ESP8266BASE_NTP_SERVER_3_MIN_INTERVAL_MS` 限制请求频率，WiFi 重连保留此间隔。未同步时，`/health` 公开最近失败类型 `ntpLastFailure` 和源序号 `ntpFailureSource`（1～3，整轮失败为 0）。已同步时，`ntpTrustedSourceMask` 的低三位分别对应设钟所用的来源。
 
-**设钟一次 + 运行只校验**：墙钟每次启动至多设置一次，且在首次 MQTT/TLS 放行前。设钟后每 `ESP8266BASE_NTP_SYNC_INTERVAL`（默认 3600s）做一次双源校验，复用获信时的 IP；网络类校验失败后如 WiFi 重连，按原域名刷新 DNS。双源一致但与本地墙钟偏差超过 2s 时只记录 `ntp_time_suspect clock_delta_ms=... (clock left unchanged)`，**绝不回拨或前拨墙钟**（回拨会永久冻结命令账本），也不自动重启。WiFi 断开 `reset()` 释放 UDP 但不清已可信闘锁；重连后不重新设钟，墙钟继续走，MQTT 不因重连等待对时。
+**设钟一次 + 运行只校验**：墙钟每次启动至多设置一次，且在首次 MQTT/TLS 放行前。设钟后每 `ESP8266BASE_NTP_SYNC_INTERVAL`（默认 3600s）按相同规则做一次双源校验，复用已解析的 IP；网络类校验失败后如 WiFi 重连，按原域名刷新 DNS。双源一致但与本地墙钟偏差超过 2s 时只记录 `ntp_time_suspect clock_delta_ms=... (clock left unchanged)`，**绝不回拨或前拨墙钟**（回拨会永久冻结命令账本），也不自动重启。WiFi 断开 `reset()` 释放 UDP 但不清已可信闘锁；重连后不重新设钟，墙钟继续走，MQTT 不因重连等待对时。
 
 `ntp_trusted` 后可读取两源平均 RTT 与保守一致窗（`hasMeasuredUncertainty()`/`lastSyncRttMs()`/`estimatedUncertaintyMs()`）；该估计受链路不对称影响，不是硬实时误差保证。明文 NTP 的 nonce 主要防离线伪造；不同 IP + RTT 门 + 年份窗是纵深防护，不宣称抵御完全受控链路上的时间篡改。
 

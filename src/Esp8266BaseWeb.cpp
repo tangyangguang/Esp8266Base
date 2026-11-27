@@ -1871,6 +1871,8 @@ void Esp8266BaseWeb::_handleHealth() {
     if (!Esp8266BaseNTP::isSynced()) {
         json.text("ntpLastFailure", Esp8266BaseNTP::lastFailure());
         json.number("ntpFailureSource", Esp8266BaseNTP::lastFailureSource());
+    } else {
+        json.number("ntpTrustedSourceMask", Esp8266BaseNTP::trustedSourceMask());
     }
 #endif
     json.number("wifiAttempt", Esp8266BaseWiFi::attemptCount());

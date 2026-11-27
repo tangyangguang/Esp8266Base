@@ -37,10 +37,12 @@
 #define ESP8266BASE_NTP_SERVER_2 "ntp.tencent.com"
 #endif
 
-// 第三源默认空：双源固定使用前两个，移除了质量参差的公共池；保留宏仅为不破坏
-// 编译期覆盖契约，非空时当前版本仍不参与信任判定。
+// 默认为双源。终端可显式配置独立第三源，允许任意两个合格来源达成一致。
 #ifndef ESP8266BASE_NTP_SERVER_3
 #define ESP8266BASE_NTP_SERVER_3 ""
+#endif
+#ifndef ESP8266BASE_NTP_SERVER_3_MIN_INTERVAL_MS
+#define ESP8266BASE_NTP_SERVER_3_MIN_INTERVAL_MS 0
 #endif
 
 class Esp8266BaseNTP {
@@ -70,7 +72,8 @@ public:
     static uint32_t lastSyncRttMs();
     static uint16_t estimatedUncertaintyMs();
     static const char* lastFailure();
-    static uint8_t lastFailureSource();   // 1/2 for a specific source, 0 for the pair/socket
+    static uint8_t lastFailureSource();   // 1..3 for a specific source, 0 for the pair/socket
+    static uint8_t trustedSourceMask();   // Bits 0..2 of the pair that set the clock
 
 private:
     enum class Mode : uint8_t { ACQUIRE = 0, VERIFY = 1 };
@@ -80,12 +83,12 @@ private:
     static bool     _logSwitched;    // 1B：日志时间格式是否已切换
     static bool     _uncertaintyMeasured; // 1B
     static bool     _waiting;        // 1B：正在等待某个源的 UDP 应答
-    static bool     _retryPending;   // 1B：等待下一轮主循环重试当前源
+    static bool     _requestPending; // 1B：等待发起下一次请求，届时重绑 UDP
     static bool     _sourceRetried;   // 1B：当前源已使用一次重试机会
     static bool     _activityActive; // 1B：安全关键活动运行中，暂停 DNS/UDP
     static bool     _refreshResolverAfterReconnect; // 1B：VERIFY 网络失败，下次重连重解析
     static uint8_t  _mode;           // 1B：Mode
-    static uint8_t  _serverIndex;    // 1B：当前等待的源 0/1
+    static uint8_t  _serverIndex;    // 1B：当前在途或待发请求的来源
     static uint8_t  _attempts;       // 1B：采集失败退避计数
     static uint16_t _estimatedUncertaintyMs; // 2B：一致窗，不伪装硬上界
     static uint32_t _startedMs;      // 4B：本次 begin 时间
@@ -100,8 +103,9 @@ private:
     static void _requestServer(uint8_t index);
     static bool _pollResponse();   // 收到合法响应并入样，返回 true
     static void _advanceOrFinish(uint32_t now);
-    static void _finishAcquire(uint32_t now);
-    static void _finishVerify(uint32_t now);
+    static void _finishAcquire(uint32_t now, uint8_t first, uint64_t trustedAtLast);
+    static void _finishVerify(uint32_t now, uint8_t first);
+    static void _scheduleRequest(uint8_t index, uint32_t dueMs);
     static void _retryOrAbort(uint32_t now, uint8_t index, const char* reason);
     static void _abortCycle(uint32_t now, const char* reason, uint8_t source = 0);
     static const char* _serverName(uint8_t index);

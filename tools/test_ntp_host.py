@@ -62,7 +62,9 @@ CASE = r"""
 using Ntp = Esp8266BaseNTP;
 constexpr uint32_t epoch = 1767225600;
 uint32_t now, tick;
-unsigned sent[3], lookups[3], clockWrites, randomCounter, failSecondDns;
+unsigned sent[4], lookups[4], clockWrites, randomCounter, failSecondDns;
+unsigned verificationLogs;
+bool duplicatePrimary;
 timeval wallClock{};
 IPAddress peer;
 bool open, received;
@@ -77,14 +79,18 @@ int fakeSetTime(const timeval* value, const void*) {
     return 0;
 }
 void Esp8266BaseLog::setTimeProvider(Esp8266BaseTimeProviderFn) {}
-void Esp8266BaseLog::log_P(uint8_t, const char*, PGM_P, ...) {}
+void Esp8266BaseLog::log_P(uint8_t, const char*, PGM_P format, ...) {
+    if (strstr(format, "ntp_time_verified") || strstr(format, "ntp_time_suspect"))
+        ++verificationLogs;
+}
 int FakeWiFi::hostByName(const char* name, IPAddress& ip, uint32_t timeout) {
     assert(timeout == 3000);
-    const uint32_t source = strstr(name, "aliyun") ? 1 : 2;
-    assert(strcmp(name, source == 1 ? "ntp.aliyun.com" : "ntp.tencent.com") == 0);
+    const uint32_t source = strcmp(name, ESP8266BASE_NTP_SERVER_1) == 0 ? 1
+        : strcmp(name, ESP8266BASE_NTP_SERVER_2) == 0 ? 2 : 3;
+    if (source == 3) assert(strcmp(name, ESP8266BASE_NTP_SERVER_3) == 0);
     ++lookups[source];
     if (source == 2 && failSecondDns) { --failSecondDns; return 0; }
-    ip = IPAddress{source};
+    ip = IPAddress{duplicatePrimary && source == 2 ? 1 : source};
     return 1;
 }
 bool WiFiUDP::begin(uint16_t port) { assert(port == 2390 && !open); return open = true; }
@@ -110,12 +116,13 @@ int WiFiUDP::read(uint8_t* data, size_t size) {
 }
 
 void pollAt(uint32_t ms) { now = ms; Ntp::handle(); }
-void respond(bool oldNonce = false, uint8_t version = 3) {
+void respond(bool oldNonce = false, uint8_t version = 3, uint32_t offsetSeconds = 0) {
+    assert(open);
     memset(rx, 0, sizeof(rx));
     rx[0] = (version << 3) | 4;
     rx[1] = 2;
     memcpy(rx + 24, oldNonce ? lastNonce : tx + 40, 8);
-    const uint32_t seconds = epoch + now / 1000 + 2208988800U;
+    const uint32_t seconds = epoch + now / 1000 + offsetSeconds + 2208988800U;
     const uint32_t fraction = (uint64_t(now % 1000) << 32) / 1000;
     for (unsigned byte = 0; byte < 4; ++byte) {
         rx[40 + byte] = seconds >> (24 - 8 * byte);
@@ -132,9 +139,118 @@ void checkClock() {
     Ntp::begin();
     assert(Ntp::isSynced() && clockWrites == 1);
 }
+
+void testThreeSources(const char* scenario) {
+    duplicatePrimary = strcmp(scenario, "three_duplicate") == 0;
+    Ntp::begin();
+    pollAt(1000);
+    assert(sent[1] == 1 && !Ntp::isSynced());
+
+    if (strcmp(scenario, "three_fail1") == 0 || strcmp(scenario, "three_single") == 0) {
+        pollAt(4000);
+        assert(!open && sent[2] == 0 && Ntp::lastFailureSource() == 1);
+        pollAt(4001);
+        assert(sent[2] == 1);
+        if (strcmp(scenario, "three_single") == 0) {
+            pollAt(7001);
+            pollAt(7002);
+            assert(sent[3] == 1);
+            now = 7100;
+            respond();
+            assert(!Ntp::isSynced() && clockWrites == 0 && !open);
+            Ntp::reset();
+            Ntp::begin();
+            pollAt(8100);
+            now = 8200;
+            respond();
+            pollAt(11200);
+            pollAt(11201);
+            assert(sent[3] == 1 && !open && !Ntp::isSynced());
+            now = 207000;
+            Ntp::reset();
+            Ntp::begin();
+            pollAt(208000);
+            now = 208100;
+            respond();
+            pollAt(211100);
+            pollAt(211101);
+            assert(sent[3] == 2 && !Ntp::isSynced());
+            now = 211200;
+            respond();
+            assert(Ntp::trustedSourceMask() == 5);
+            checkClock();
+            return;
+        }
+        now = 4100;
+        respond();
+        assert(sent[3] == 1);
+        now = 4200;
+        respond();
+        assert(Ntp::trustedSourceMask() == 6);
+        checkClock();
+        // Runtime verification can skip the failed first source as well.
+        pollAt(205000);
+        pollAt(208000);
+        pollAt(208001);
+        const unsigned runtimeLookups = lookups[2];
+        now = 208100;
+        respond();
+        assert(sent[3] == 2 && open);
+        now = 208200;
+        respond();
+        assert(Ntp::isSynced() && clockWrites == 1 && !open && verificationLogs == 1);
+        assert(lookups[2] == runtimeLookups);
+        return;
+    }
+
+    now = 1100;
+    respond();
+    assert(lookups[2] == 1);
+    if (strcmp(scenario, "three_fail2") == 0) {
+        pollAt(4100);
+        assert(Ntp::lastFailureSource() == 2 && sent[3] == 0 && !open);
+        pollAt(4101);
+        now = 4200;
+    } else if (strcmp(scenario, "three_pause") == 0) {
+        pollAt(4100);
+        Ntp::setActivityActive(true);
+        pollAt(4600);
+        assert(sent[3] == 0 && !open && !Ntp::isSynced());
+        Ntp::setActivityActive(false);
+        pollAt(5600);
+        assert(sent[1] == 2 && sent[3] == 0);
+        return;
+    } else {
+        now = 1200;
+        const bool conflict = strcmp(scenario, "three_conflict") == 0 ||
+                              strcmp(scenario, "three_none") == 0;
+        respond(false, 3, conflict ? 2 : 0);
+        if (strcmp(scenario, "three_fast") == 0) {
+            assert(Ntp::trustedSourceMask() == 3 && lookups[3] == 0);
+            checkClock();
+            return;
+        }
+        now = 1300;
+    }
+    assert(sent[3] == 1 && !Ntp::isSynced());
+    const bool noPair = strcmp(scenario, "three_none") == 0;
+    respond(false, 3, noPair ? 4 : 0);
+    if (noPair) {
+        assert(!open && !Ntp::isSynced() && clockWrites == 0);
+        assert(strcmp(Ntp::lastFailure(), "sources_untrusted") == 0);
+        return;
+    }
+    assert(Ntp::trustedSourceMask() == 5);
+    checkClock();
+}
+
 int main(int argc, char** argv) {
     assert(argc == 2);
     const char* scenario = argv[1];
+    if (strncmp(scenario, "three_", 6) == 0) {
+        testThreeSources(scenario);
+        return 0;
+    }
     failSecondDns = strcmp(scenario, "dns") == 0;
     Ntp::begin();
     pollAt(1000);
@@ -255,3 +371,17 @@ with tempfile.TemporaryDirectory() as work:
     for scenario in scenarios:
         subprocess.run([str(binary), scenario], check=True)
     print("NTP driver passed:", ", ".join(scenarios))
+    if len(sys.argv) == 1:
+        subprocess.run(
+            ["c++", "-std=c++17", "-DESP8266BASE_USE_NTP=1", "-DESP8266BASE_USE_WATCHDOG=0",
+             '-DESP8266BASE_NTP_SERVER_2="ntp2.tencent.com"',
+             '-DESP8266BASE_NTP_SERVER_3="ntp.nict.jp"',
+             "-DESP8266BASE_NTP_SERVER_3_MIN_INTERVAL_MS=200000",
+             "-I", work, "-I", str(ROOT / "src"), str(driver), str(case), "-o", str(binary)],
+            check=True,
+        )
+        scenarios = ("three_fast", "three_fail1", "three_fail2", "three_conflict",
+                     "three_duplicate", "three_single", "three_pause", "three_none")
+        for scenario in scenarios:
+            subprocess.run([str(binary), scenario], check=True)
+        print("NTP three-source driver passed:", ", ".join(scenarios))

@@ -31,7 +31,7 @@ bool     Esp8266BaseNTP::_timeSuspect = false;
 bool     Esp8266BaseNTP::_logSwitched = false;
 bool     Esp8266BaseNTP::_uncertaintyMeasured = false;
 bool     Esp8266BaseNTP::_waiting = false;
-bool     Esp8266BaseNTP::_retryPending = false;
+bool     Esp8266BaseNTP::_requestPending = false;
 bool     Esp8266BaseNTP::_sourceRetried = false;
 bool     Esp8266BaseNTP::_activityActive = false;
 bool     Esp8266BaseNTP::_refreshResolverAfterReconnect = false;
@@ -47,12 +47,17 @@ uint32_t Esp8266BaseNTP::_sentMs = 0;
 uint32_t Esp8266BaseNTP::_lastSyncRttMs = 0;
 
 static WiFiUDP _ntpUdp;
-static IPAddress _serverIp[2];          // 启动期解析并缓存，运行期校验零 DNS
+static constexpr uint8_t NTP_SOURCE_COUNT = sizeof(ESP8266BASE_NTP_SERVER_3) > 1 ? 3 : 2;
+static IPAddress _serverIp[NTP_SOURCE_COUNT];
 static uint8_t _nonce[8];
-static core::Sample _sample[2];
+static core::Sample _sample[NTP_SOURCE_COUNT];
 static const char* _lastFailure = "none";
 static const char* _rejectedReply = nullptr;
 static uint8_t _lastFailureSource = 0;
+static uint8_t _trustedSourceMask = 0;
+static bool _thirdSourceCooling = false;
+static uint32_t _thirdSourceSentMs = 0;
+static constexpr uint32_t NTP_THIRD_SOURCE_INTERVAL_MS = ESP8266BASE_NTP_SERVER_3_MIN_INTERVAL_MS;
 static const uint16_t NTP_PORT = 123;
 static const uint16_t NTP_LOCAL_PORT = 2390;
 static const uint32_t NTP_RESPONSE_TIMEOUT_MS = 3000;
@@ -68,6 +73,11 @@ static const char NTP_S1[] PROGMEM = ESP8266BASE_NTP_SERVER_1;
 static const char NTP_S2[] PROGMEM = ESP8266BASE_NTP_SERVER_2;
 static const char NTP_S3[] PROGMEM = ESP8266BASE_NTP_SERVER_3;
 static const char* const NTP_SERVERS[] PROGMEM = { NTP_S1, NTP_S2, NTP_S3 };
+
+static bool nextSourceAvailable(uint8_t current) {
+    const uint8_t next = current + 1;
+    return next < NTP_SOURCE_COUNT && (next != 2 || !_thirdSourceCooling);
+}
 
 // ----------------------------------------------------------------------------
 // begin — WiFi（重）连接后触发；设时区、拒绝 DHCP 时间源，幂等
@@ -85,18 +95,16 @@ bool Esp8266BaseNTP::begin() {
     _lastPendingLogMs = 0;
     _lastCheckMs = 0;
     _waiting = false;
-    _retryPending = false;
+    _requestPending = false;
     _serverIndex = 0;
     if (!_clockTrusted) {
         _attempts = 0;  // 重连后给未获信阶段一个新鲜退避
         // 未获信：每次重连都重新解析，供双源采集。
-        _serverIp[0] = IPAddress();
-        _serverIp[1] = IPAddress();
+        for (auto& ip : _serverIp) ip = IPAddress();
     } else if (_refreshResolverAfterReconnect) {
         // 上一轮校验因网络/DNS/超时失败：重连后刷新一次解析（应对服务器 IP
         // 变更或漫游到异构网络），然后清除标记。
-        _serverIp[0] = IPAddress();
-        _serverIp[1] = IPAddress();
+        for (auto& ip : _serverIp) ip = IPAddress();
         _refreshResolverAfterReconnect = false;
     }
     // 已获信且上轮校验成功：复用缓存 IP，稳态重连零同步 DNS，避免弱网下
@@ -104,8 +112,8 @@ bool Esp8266BaseNTP::begin() {
     // 已获可信时间后重连：不重新设钟，安排一次运行期校验即可。
     _nextActionMs = _startedMs + 1000UL;
 
-    ESP8266BASE_LOG_I_P("NTP ", "ntp_client_started timezone=%s servers=%s,%s set_clock=dual_source_consensus dhcp_ntp=off trusted=%s",
-                      tz, ESP8266BASE_NTP_SERVER_1, ESP8266BASE_NTP_SERVER_2,
+    ESP8266BASE_LOG_I_P("NTP ", "ntp_client_started timezone=%s sources=%u set_clock=dual_source_consensus dhcp_ntp=off trusted=%s",
+                      tz, static_cast<unsigned>(NTP_SOURCE_COUNT),
                       _clockTrusted ? "yes" : "no");
     return true;
 }
@@ -123,7 +131,7 @@ void Esp8266BaseNTP::setActivityActive(bool active) {
             _ntpUdp.stop();
             _waiting = false;
         }
-        _retryPending = false;
+        _requestPending = false;
     } else {
         // 活动结束后尽快重新采集/校验一次（保留的 _nextActionMs 可能远在将来）。
         _lastCheckMs = 0;
@@ -138,6 +146,9 @@ bool Esp8266BaseNTP::activityActive() { return _activityActive; }
 // ----------------------------------------------------------------------------
 void Esp8266BaseNTP::handle() {
     const uint32_t now = millis();
+    if (NTP_THIRD_SOURCE_INTERVAL_MS > 0 && _thirdSourceCooling &&
+        now - _thirdSourceSentMs >= NTP_THIRD_SOURCE_INTERVAL_MS)
+        _thirdSourceCooling = false;
 
     // 安全关键活动运行中：不发起 DNS/UDP，避免弱网同步解析阻塞主循环。
     // 在途请求已在 true 边沿释放；这里直接返回，不采样 _lastCheckMs，
@@ -159,19 +170,21 @@ void Esp8266BaseNTP::handle() {
         return;
     }
 
+    if (_requestPending) {
+        if (!_isDue(now, _nextActionMs)) return;
+        _requestPending = false;
+        if (_ntpUdp.begin(NTP_LOCAL_PORT))
+            _requestServer(_serverIndex);
+        else
+            _abortCycle(now, "udp_bind_failed");
+        return;
+    }
+
     if (now - _lastCheckMs < 1000UL) return;  // 空闲调度 1s 节流
     _lastCheckMs = now;
 
     if (_isDue(now, _nextActionMs)) {
-        if (_retryPending) {
-            _retryPending = false;
-            if (_ntpUdp.begin(NTP_LOCAL_PORT))
-                _requestServer(_serverIndex);
-            else
-                _abortCycle(now, "udp_bind_failed");
-        } else {
-            _startCycle(now, _clockTrusted ? Mode::VERIFY : Mode::ACQUIRE);
-        }
+        _startCycle(now, _clockTrusted ? Mode::VERIFY : Mode::ACQUIRE);
     } else if (!_clockTrusted &&
                (now - _lastPendingLogMs >= 30000UL || _lastPendingLogMs == 0)) {
         _lastPendingLogMs = now;
@@ -184,7 +197,7 @@ void Esp8266BaseNTP::handle() {
 void Esp8266BaseNTP::reset() {
     _ntpUdp.stop();
     _waiting = false;
-    _retryPending = false;
+    _requestPending = false;
     // 不触碰 _activityActive：它表达业务输出状态，与 WiFi 连接状态正交。
     // 关键：不清除 _clockTrusted/_timeSuspect。墙钟继续走，重连不重新设钟。
     ESP8266BASE_LOG_I_P("NTP ", "ntp_client_reset reason=wifi_disconnected trusted=%s",
@@ -198,8 +211,7 @@ void Esp8266BaseNTP::_startCycle(uint32_t now, Mode mode) {
     _mode = static_cast<uint8_t>(mode);
     _serverIndex = 0;
     _sourceRetried = false;
-    _sample[0] = core::Sample{};
-    _sample[1] = core::Sample{};
+    for (auto& sample : _sample) sample = core::Sample{};
     if (!_ntpUdp.begin(NTP_LOCAL_PORT)) {
         _abortCycle(now, "udp_bind_failed");
         return;
@@ -255,6 +267,10 @@ void Esp8266BaseNTP::_requestServer(uint8_t index) {
         _ntpUdp.write(pkt, sizeof(pkt)) == sizeof(pkt);
     if (packetReady && _ntpUdp.endPacket()) {
         _sentMs = millis();  // RTT 从实际发出起算，排除 DNS 与组包耗时
+        if (NTP_THIRD_SOURCE_INTERVAL_MS > 0 && index == 2) {
+            _thirdSourceSentMs = _sentMs;
+            _thirdSourceCooling = true;
+        }
         _waiting = true;
         _serverIndex = index;
         ESP8266BASE_LOG_I_P("NTP ", "ntp_request server=%s ip=%s index=%u mode=%s",
@@ -319,35 +335,38 @@ bool Esp8266BaseNTP::_pollResponse() {
 
 void Esp8266BaseNTP::_advanceOrFinish(uint32_t now) {
     const bool acquire = static_cast<Mode>(_mode) == Mode::ACQUIRE;
-    if (acquire) {
-        if (_sample[_serverIndex].rttMs > core::RTT_GATE_MS) {
-            _retryOrAbort(now, _serverIndex, "rtt_above_gate");
+    const auto& last = _sample[_serverIndex];
+    if (last.rttMs > core::RTT_GATE_MS) {
+        _retryOrAbort(now, _serverIndex, "rtt_above_gate");
+        return;
+    }
+    const char* pairFailure = nullptr;
+    for (uint8_t first = 0; first < _serverIndex; ++first) {
+        if (!_sample[first].valid()) continue;
+        uint64_t trustedAtLast = 0;
+        if (core::evaluateAcquisition(_sample[first], last, trustedAtLast) == core::Verdict::TRUSTED) {
+            if (acquire) _finishAcquire(now, first, trustedAtLast);
+            else _finishVerify(now, first);
             return;
         }
+        if (!pairFailure || _sample[first].serverIp4 != last.serverIp4)
+            pairFailure = _sample[first].serverIp4 == last.serverIp4
+                ? "same_source_ip" : "sources_untrusted";
     }
-    if (_serverIndex == 0) {
+    if (nextSourceAvailable(_serverIndex)) {
         _sourceRetried = false;
-        _requestServer(1);
+        _requestServer(_serverIndex + 1);
         return;
     }
-    if (acquire)
-        _finishAcquire(now);
-    else
-        _finishVerify(now);
+    if (pairFailure) _abortCycle(now, pairFailure);
+    else _abortCycle(now, _lastFailure, _lastFailureSource);
 }
 
-void Esp8266BaseNTP::_finishAcquire(uint32_t now) {
-    uint64_t trustedAtB = 0;
-    const core::Verdict verdict =
-        core::evaluateAcquisition(_sample[0], _sample[1], trustedAtB);
-    if (verdict != core::Verdict::TRUSTED) {
-        _abortCycle(now, _sample[0].serverIp4 == _sample[1].serverIp4
-                         ? "same_source_ip" : "sources_untrusted");
-        return;
-    }
-
+void Esp8266BaseNTP::_finishAcquire(uint32_t now, uint8_t first, uint64_t trustedAtLast) {
+    const auto& a = _sample[first];
+    const auto& b = _sample[_serverIndex];
     // 把可信时间从样本 b 接收时刻推进到设置瞬间再 settimeofday。
-    const uint64_t setUs = trustedAtB + uint64_t(now - _sample[1].atMs) * 1000ULL;
+    const uint64_t setUs = trustedAtLast + uint64_t(now - b.atMs) * 1000ULL;
     timeval tv;
     tv.tv_sec = static_cast<time_t>(setUs / 1000000ULL);
     tv.tv_usec = static_cast<suseconds_t>(setUs % 1000000ULL);
@@ -357,30 +376,29 @@ void Esp8266BaseNTP::_finishAcquire(uint32_t now) {
     }
 
     _clockTrusted = true;
+    _trustedSourceMask = (1U << first) | (1U << _serverIndex);
     _lastFailure = "none";
     _lastFailureSource = 0;
     _timeSuspect = false;
     _uncertaintyMeasured = true;
-    _lastSyncRttMs = (uint32_t(_sample[0].rttMs) + _sample[1].rttMs) / 2U;
-    _estimatedUncertaintyMs =
-        core::agreeWindowMs(_sample[0].rttMs, _sample[1].rttMs);
+    _lastSyncRttMs = (uint32_t(a.rttMs) + b.rttMs) / 2U;
+    _estimatedUncertaintyMs = core::agreeWindowMs(a.rttMs, b.rttMs);
     _attempts = 0;
     _nextActionMs = now + uint32_t(ESP8266BASE_NTP_SYNC_INTERVAL) * 1000UL;
     _finishSync(time(nullptr));
-    ESP8266BASE_LOG_I_P("NTP ", "ntp_trusted rtt0=%lums rtt1=%lums agree=%ums",
-                      static_cast<unsigned long>(_sample[0].rttMs),
-                      static_cast<unsigned long>(_sample[1].rttMs),
+    ESP8266BASE_LOG_I_P("NTP ", "ntp_trusted source_mask=%u agree=%ums",
+                      static_cast<unsigned>(_trustedSourceMask),
                       static_cast<unsigned>(_estimatedUncertaintyMs));
 }
 
-void Esp8266BaseNTP::_finishVerify(uint32_t now) {
+void Esp8266BaseNTP::_finishVerify(uint32_t now, uint8_t first) {
     timeval tv;
     gettimeofday(&tv, nullptr);
     const uint64_t localUs =
         uint64_t(tv.tv_sec) * 1000000ULL + static_cast<uint64_t>(tv.tv_usec);
     uint64_t trustedNow = 0;
     const core::Verdict verdict =
-        core::evaluateVerification(_sample[0], _sample[1], localUs, now, trustedNow);
+        core::evaluateVerification(_sample[first], _sample[_serverIndex], localUs, now, trustedNow);
 
     _attempts = 0;
     _nextActionMs = now + uint32_t(ESP8266BASE_NTP_SYNC_INTERVAL) * 1000UL;
@@ -402,7 +420,18 @@ void Esp8266BaseNTP::_finishVerify(uint32_t now) {
 }
 
 void Esp8266BaseNTP::_retryOrAbort(uint32_t now, uint8_t index, const char* reason) {
-    if (static_cast<Mode>(_mode) != Mode::ACQUIRE || _sourceRetried) {
+    _sample[index] = core::Sample{};
+    if (NTP_SOURCE_COUNT == 3 && nextSourceAvailable(index)) {
+        _lastFailure = reason;
+        _lastFailureSource = index + 1;
+        if (static_cast<Mode>(_mode) == Mode::VERIFY &&
+            (strcmp(reason, "dns_failed") == 0 || strcmp(reason, "send_failed") == 0 ||
+             strcmp(reason, "response_timeout") == 0 || _rejectedReply == reason))
+            _refreshResolverAfterReconnect = true;
+        _scheduleRequest(index + 1, now);
+        return;
+    }
+    if (NTP_SOURCE_COUNT == 3 || static_cast<Mode>(_mode) != Mode::ACQUIRE || _sourceRetried) {
         _abortCycle(now, reason, index + 1);
         return;
     }
@@ -411,23 +440,26 @@ void Esp8266BaseNTP::_retryOrAbort(uint32_t now, uint8_t index, const char* reas
     // Leave any valid sample from the other source intact. Closing the socket
     // drops queued packets and the next request generates a fresh nonce.
     _sourceRetried = true;
+    _scheduleRequest(index, now + NTP_RETRY_DELAY_MS);
+    ESP8266BASE_LOG_W_P("NTP ", "ntp_source_retry server=%s reason=%s",
+                      _serverName(index), reason);
+}
+
+void Esp8266BaseNTP::_scheduleRequest(uint8_t index, uint32_t dueMs) {
     _waiting = false;
     _ntpUdp.stop();
     _serverIndex = index;
-    _retryPending = true;
-    _nextActionMs = now + NTP_RETRY_DELAY_MS;
-    ESP8266BASE_LOG_W_P("NTP ", "ntp_source_retry server=%s reason=%s",
-                      _serverName(index), reason);
+    _requestPending = true;
+    _nextActionMs = dueMs;
 }
 
 void Esp8266BaseNTP::_abortCycle(uint32_t now, const char* reason, uint8_t source) {
     _lastFailure = reason;
     _lastFailureSource = source;
     _waiting = false;
-    _retryPending = false;
+    _requestPending = false;
     _ntpUdp.stop();  // 退避/失败期间不常驻监听，下轮 _startCycle 重新 begin
-    _sample[0] = core::Sample{};
-    _sample[1] = core::Sample{};
+    for (auto& sample : _sample) sample = core::Sample{};
     if (static_cast<Mode>(_mode) == Mode::VERIFY) {
         // 运行期校验遇网络/DNS 问题：不是不信任，下个正常周期再校验，不快速重试。
         // 网络类失败标记下一次 WiFi 重连刷新解析；时间不一致（sources_untrusted）
@@ -501,6 +533,7 @@ bool Esp8266BaseNTP::isSynced() {
 
 const char* Esp8266BaseNTP::lastFailure() { return _lastFailure; }
 uint8_t Esp8266BaseNTP::lastFailureSource() { return _lastFailureSource; }
+uint8_t Esp8266BaseNTP::trustedSourceMask() { return _trustedSourceMask; }
 
 bool Esp8266BaseNTP::hasMeasuredUncertainty() {
     return _clockTrusted && _uncertaintyMeasured;

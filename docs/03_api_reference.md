@@ -719,7 +719,7 @@ static bool begin();
 ```cpp
 static void handle();
 ```
-驱动对两个钉死权威源的顺序采集。**未获可信时间时为设钟模式**：两个源必须解析到不同 IP、各自 RTT ≤ 500ms、时间值落在合理年份窗（2023..2035）、并按本地单调钟归一到同一时刻后结果一致（一致窗与实测 RTT 挂钩，下限 250ms），才 `settimeofday` 一次并置位本次启动的已可信闘锁；任一条件不满足就丢弃整批并按 2s→60s 退避重新采集（fail-closed：此时 MQTT/TLS 不放行）。**已获可信时间后为只校验模式**：周期性对双源重新比对，发现双源一致时间与本地墙钟偏差超过 2s 只置可疑标志并记录 `ntp_time_suspect`，绝不回拨或前拨墙钟（回拨会永久冻结命令账本）。首次设钟会切换日志时间格式，并记录实际时间、启动后毫秒数和推算的本次启动时间。WiFi 断开调用 `reset()` 释放 UDP，但**不清除可信闘锁**；重连后不重新设钟，墙钟继续走。
+按配置顺序采集最多三个固定来源，前两个合格样本一致即可完成。**未获可信时间时为设钟模式**：两个源必须解析到不同 IP、各自 RTT ≤ 500ms、时间值落在合理年份窗（2023..2035）、并按本地单调钟归一到同一时刻后结果一致（一致窗与实测 RTT 挂钩，下限 250ms），才 `settimeofday` 一次并置位本次启动的已可信闘锁；无合格组合时丢弃整轮并按 2s→60s 退避重新采集（fail-closed：此时 MQTT/TLS 不放行）。**已获可信时间后为只校验模式**：周期性对双源重新比对，发现双源一致时间与本地墙钟偏差超过 2s 只置可疑标志并记录 `ntp_time_suspect`，绝不回拨或前拨墙钟（回拨会永久冻结命令账本）。首次设钟会切换日志时间格式，并记录实际时间、启动后毫秒数和推算的本次启动时间。WiFi 断开调用 `reset()` 释放 UDP，但**不清除可信闘锁**；重连后不重新设钟，墙钟继续走。
 
 ```cpp
 static bool isSynced();
@@ -741,10 +741,11 @@ static bool formatTo(char* out, size_t len, const char* fmt);
 |------|--------|
 | 时区偏移 | 28800（UTC+8，`ESP8266BASE_NTP_TIMEZONE`，支持半小时/负偏移） |
 | NTP 权威源 | ntp.aliyun.com、ntp.tencent.com（必须两个、解析到不同 IP 且结果一致；已移除 cn.pool.ntp.org） |
-| 第三源 | 默认为空（`ESP8266BASE_NTP_SERVER_3` 空串），当前不参与信任判定，仅保留编译期覆盖 |
+| 第三源 | 默认为空（`ESP8266BASE_NTP_SERVER_3` 空串），显式指定独立域名时可组成满足门限的双源组合 |
 | 运行期只校验间隔 | 3600s（`ESP8266BASE_NTP_SYNC_INTERVAL`）；复用启动期解析的 IP，不重新 DNS |
 | 双源采集门限 | 单请求等待 3s、RTT ≤ 500ms、一致窗 = (RTTa+RTTb)/4 + 100ms（下限 250ms）、年份 2023..2035 |
-| 冷启动源重试 | 每源遇到 DNS、发送失败、应答超时或 RTT 超过门限可重试一次，间隔至少 1s，保留同轮另一源的样本 |
+| 冷启动源重试 | 默认双源模式每源至多一次重试；三源模式每源每轮至多一次请求，失败推进候选 |
+| 第三源最小请求间隔 | `ESP8266BASE_NTP_SERVER_3_MIN_INTERVAL_MS` 默认 0，WiFi 重连保留限频 |
 
 ### 使用示例
 
@@ -990,7 +991,7 @@ void loop() {
 | `ESP8266BASE_NTP_TIMEZONE` | `28800` | 时区偏移秒（UTC+8 = 8×3600） |
 | `ESP8266BASE_NTP_SYNC_INTERVAL` | `3600` | NTP 重新同步间隔（秒） |
 | `ESP8266BASE_NTP_SERVER_1..2` | ntp.aliyun.com / ntp.tencent.com | 双源一致才设钟，必须解析到不同 IP |
-| `ESP8266BASE_NTP_SERVER_3` | 空串 | 预留，默认不参与信任判定 |
+| `ESP8266BASE_NTP_SERVER_3` | 空串 | 指定独立第三源以容忍一个候选失效 |
 | `ESP8266BASE_WDT_TIMEOUT_MS` | `2500` | 看门狗超时毫秒 |
 | `ESP8266BASE_CFG_DEFERRED_SIZE` | `4` | deferred 写入队列长度 |
 | `ESP8266BASE_CFG_DEFERRED_FLUSH_INTERVAL_MS` | `5000` | deferred 写入最小刷盘间隔 ms |
