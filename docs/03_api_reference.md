@@ -743,7 +743,8 @@ static bool formatTo(char* out, size_t len, const char* fmt);
 | NTP 权威源 | ntp.aliyun.com、ntp.tencent.com（必须两个、解析到不同 IP 且结果一致；已移除 cn.pool.ntp.org） |
 | 第三源 | 默认为空（`ESP8266BASE_NTP_SERVER_3` 空串），当前不参与信任判定，仅保留编译期覆盖 |
 | 运行期只校验间隔 | 3600s（`ESP8266BASE_NTP_SYNC_INTERVAL`）；复用启动期解析的 IP，不重新 DNS |
-| 双源采集门限 | 单源等待 3s、RTT ≤ 500ms、一致窗 = (RTTa+RTTb)/4 + 100ms（下限 250ms）、年份 2023..2035 |
+| 双源采集门限 | 单请求等待 3s、RTT ≤ 500ms、一致窗 = (RTTa+RTTb)/4 + 100ms（下限 250ms）、年份 2023..2035 |
+| 冷启动源重试 | 每源遇到 DNS、发送失败、应答超时或 RTT 超过门限可重试一次，间隔至少 1s，保留同轮另一源的样本 |
 
 ### 使用示例
 
@@ -989,6 +990,7 @@ void loop() {
 | `ESP8266BASE_NTP_TIMEZONE` | `28800` | 时区偏移秒（UTC+8 = 8×3600） |
 | `ESP8266BASE_NTP_SYNC_INTERVAL` | `3600` | NTP 重新同步间隔（秒） |
 | `ESP8266BASE_NTP_SERVER_1..2` | ntp.aliyun.com / ntp.tencent.com | 双源一致才设钟，必须解析到不同 IP |
+| `ESP8266BASE_NTP_SERVER_1_RETRY` / `ESP8266BASE_NTP_SERVER_2_RETRY` | 空串 | 冷启动重试使用对应服务商的备用域名，空串则重试原域名 |
 | `ESP8266BASE_NTP_SERVER_3` | 空串 | 预留，默认不参与信任判定 |
 | `ESP8266BASE_WDT_TIMEOUT_MS` | `2500` | 看门狗超时毫秒 |
 | `ESP8266BASE_CFG_DEFERRED_SIZE` | `4` | deferred 写入队列长度 |

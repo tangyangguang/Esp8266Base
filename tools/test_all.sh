@@ -26,6 +26,7 @@ run() {
 run git diff --check
 run bash tools/check_static.sh
 run python3 tools/check_logic.py
+run python3 tools/test_ntp_host.py
 run python3 tools/test_resource_budget.py
 run python3 tools/test_config_mdns_host.py
 run python3 tools/test_watchdog_host.py

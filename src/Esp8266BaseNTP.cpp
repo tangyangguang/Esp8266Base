@@ -31,10 +31,13 @@ bool     Esp8266BaseNTP::_timeSuspect = false;
 bool     Esp8266BaseNTP::_logSwitched = false;
 bool     Esp8266BaseNTP::_uncertaintyMeasured = false;
 bool     Esp8266BaseNTP::_waiting = false;
+bool     Esp8266BaseNTP::_retryPending = false;
+bool     Esp8266BaseNTP::_sourceRetried = false;
 bool     Esp8266BaseNTP::_activityActive = false;
 bool     Esp8266BaseNTP::_refreshResolverAfterReconnect = false;
 uint8_t  Esp8266BaseNTP::_mode = static_cast<uint8_t>(Mode::ACQUIRE);
 uint8_t  Esp8266BaseNTP::_serverIndex = 0;
+uint8_t  Esp8266BaseNTP::_selectedRetrySources = 0;
 uint8_t  Esp8266BaseNTP::_attempts = 0;
 uint16_t Esp8266BaseNTP::_estimatedUncertaintyMs = 0;
 uint32_t Esp8266BaseNTP::_startedMs = 0;
@@ -51,6 +54,7 @@ static core::Sample _sample[2];
 static const uint16_t NTP_PORT = 123;
 static const uint16_t NTP_LOCAL_PORT = 2390;
 static const uint32_t NTP_RESPONSE_TIMEOUT_MS = 3000;
+static const uint32_t NTP_RETRY_DELAY_MS = 1000;
 // 同步 DNS 上界：core 的 hostByName 默认每个名字最长阻塞 10s。双源采集顺序解析两个
 // 名字，弱信号/外网丢包下最坏可在主循环（NTP 段位于 Web 服务之前）阻塞约 20s，期间
 // 本地网页无法响应。限到 3s 与单源 UDP 超时一致，两个源最坏约 6s，仍在 NTP 8s 看门狗
@@ -62,6 +66,9 @@ static const char NTP_S1[] PROGMEM = ESP8266BASE_NTP_SERVER_1;
 static const char NTP_S2[] PROGMEM = ESP8266BASE_NTP_SERVER_2;
 static const char NTP_S3[] PROGMEM = ESP8266BASE_NTP_SERVER_3;
 static const char* const NTP_SERVERS[] PROGMEM = { NTP_S1, NTP_S2, NTP_S3 };
+static const char NTP_S1_RETRY[] PROGMEM = ESP8266BASE_NTP_SERVER_1_RETRY;
+static const char NTP_S2_RETRY[] PROGMEM = ESP8266BASE_NTP_SERVER_2_RETRY;
+static const char* const NTP_RETRY_SERVERS[] PROGMEM = { NTP_S1_RETRY, NTP_S2_RETRY };
 
 // ----------------------------------------------------------------------------
 // begin — WiFi（重）连接后触发；设时区、拒绝 DHCP 时间源，幂等
@@ -79,6 +86,7 @@ bool Esp8266BaseNTP::begin() {
     _lastPendingLogMs = 0;
     _lastCheckMs = 0;
     _waiting = false;
+    _retryPending = false;
     _serverIndex = 0;
     if (!_clockTrusted) {
         _attempts = 0;  // 重连后给未获信阶段一个新鲜退避
@@ -116,6 +124,7 @@ void Esp8266BaseNTP::setActivityActive(bool active) {
             _ntpUdp.stop();
             _waiting = false;
         }
+        _retryPending = false;
     } else {
         // 活动结束后尽快重新采集/校验一次（保留的 _nextActionMs 可能远在将来）。
         _lastCheckMs = 0;
@@ -140,11 +149,13 @@ void Esp8266BaseNTP::handle() {
     // 1 秒空闲节流量化（否则 RTT 会被高估到约 1s 而撞上 500ms 信任门）。
     if (_waiting) {
         if (_pollResponse()) {
-            _advanceOrFinish(now);
+            // _pollResponse timestamps the sample after handle() reads now.
+            // Finish with a fresh reading so the sample age cannot underflow.
+            _advanceOrFinish(millis());
             return;
         }
         if (now - _sentMs >= NTP_RESPONSE_TIMEOUT_MS)
-            _abortCycle(now, "response_timeout");
+            _retryOrAbort(now, _serverIndex, "response_timeout");
         return;
     }
 
@@ -152,7 +163,15 @@ void Esp8266BaseNTP::handle() {
     _lastCheckMs = now;
 
     if (_isDue(now, _nextActionMs)) {
-        _startCycle(now, _clockTrusted ? Mode::VERIFY : Mode::ACQUIRE);
+        if (_retryPending) {
+            _retryPending = false;
+            if (_ntpUdp.begin(NTP_LOCAL_PORT))
+                _requestServer(_serverIndex);
+            else
+                _abortCycle(now, "udp_bind_failed");
+        } else {
+            _startCycle(now, _clockTrusted ? Mode::VERIFY : Mode::ACQUIRE);
+        }
     } else if (!_clockTrusted &&
                (now - _lastPendingLogMs >= 30000UL || _lastPendingLogMs == 0)) {
         _lastPendingLogMs = now;
@@ -165,6 +184,7 @@ void Esp8266BaseNTP::handle() {
 void Esp8266BaseNTP::reset() {
     _ntpUdp.stop();
     _waiting = false;
+    _retryPending = false;
     // 不触碰 _activityActive：它表达业务输出状态，与 WiFi 连接状态正交。
     // 关键：不清除 _clockTrusted/_timeSuspect。墙钟继续走，重连不重新设钟。
     ESP8266BASE_LOG_I_P("NTP ", "ntp_client_reset reason=wifi_disconnected trusted=%s",
@@ -177,32 +197,41 @@ void Esp8266BaseNTP::reset() {
 void Esp8266BaseNTP::_startCycle(uint32_t now, Mode mode) {
     _mode = static_cast<uint8_t>(mode);
     _serverIndex = 0;
+    _sourceRetried = false;
+    if (mode == Mode::ACQUIRE) _selectedRetrySources = 0;
     _sample[0] = core::Sample{};
     _sample[1] = core::Sample{};
     if (!_ntpUdp.begin(NTP_LOCAL_PORT)) {
         _abortCycle(now, "udp_bind_failed");
         return;
     }
-    _requestServer(0, now);
+    _requestServer(0);
 }
 
-const char* Esp8266BaseNTP::_serverName(uint8_t index) {
+const char* Esp8266BaseNTP::_serverName(uint8_t index, bool retry) {
     static char name[32];
-    strncpy_P(name, reinterpret_cast<const char*>(pgm_read_ptr(&NTP_SERVERS[index])),
-              sizeof(name) - 1);
+    const char* server = reinterpret_cast<const char*>(pgm_read_ptr(&NTP_SERVERS[index]));
+    if (retry) {
+        const char* alternate = reinterpret_cast<const char*>(
+            pgm_read_ptr(&NTP_RETRY_SERVERS[index]));
+        if (pgm_read_byte(alternate) != 0) server = alternate;
+    }
+    strncpy_P(name, server, sizeof(name) - 1);
     name[sizeof(name) - 1] = '\0';
     return name;
 }
 
-bool Esp8266BaseNTP::_requestServer(uint8_t index, uint32_t now) {
-    if (index >= 2) return false;
-    const char* server = _serverName(index);
+void Esp8266BaseNTP::_requestServer(uint8_t index) {
+    const bool verify = static_cast<Mode>(_mode) == Mode::VERIFY;
+    const bool useRetryName = verify ? (_selectedRetrySources & (1U << index)) != 0
+                                     : _sourceRetried;
+    const char* server = _serverName(index, useRetryName);
 
 #if ESP8266BASE_USE_WATCHDOG
     Esp8266BaseWatchdog::feed();
 #endif
     bool resolved;
-    if (static_cast<Mode>(_mode) == Mode::VERIFY && _serverIp[index].isSet()) {
+    if (verify && _serverIp[index].isSet()) {
         resolved = true;  // 运行期校验复用启动期解析的 IP，避免 TLS 长连接期间 DNS 阻塞
     } else {
         resolved = WiFi.hostByName(server, _serverIp[index], NTP_DNS_TIMEOUT_MS) == 1 &&
@@ -214,8 +243,8 @@ bool Esp8266BaseNTP::_requestServer(uint8_t index, uint32_t now) {
     if (!resolved) {
         ESP8266BASE_LOG_W_P("NTP ", "ntp_dns_failed server=%s index=%u", server,
                           static_cast<unsigned>(index));
-        _abortCycle(now, "dns_failed");
-        return false;
+        _retryOrAbort(millis(), index, "dns_failed");
+        return;
     }
 
     uint8_t pkt[48];
@@ -239,11 +268,10 @@ bool Esp8266BaseNTP::_requestServer(uint8_t index, uint32_t now) {
                           server, _serverIp[index].toString().c_str(),
                           static_cast<unsigned>(index),
                           static_cast<Mode>(_mode) == Mode::VERIFY ? "verify" : "acquire");
-        return true;
+        return;
     }
     ESP8266BASE_LOG_W_P("NTP ", "ntp_send_failed server=%s", server);
-    _abortCycle(now, "send_failed");
-    return false;
+    _retryOrAbort(millis(), index, "send_failed");
 }
 
 bool Esp8266BaseNTP::_pollResponse() {
@@ -293,11 +321,20 @@ bool Esp8266BaseNTP::_pollResponse() {
 }
 
 void Esp8266BaseNTP::_advanceOrFinish(uint32_t now) {
+    const bool acquire = static_cast<Mode>(_mode) == Mode::ACQUIRE;
+    if (acquire) {
+        if (_sample[_serverIndex].rttMs > core::RTT_GATE_MS) {
+            _retryOrAbort(now, _serverIndex, "rtt_above_gate");
+            return;
+        }
+        if (_sourceRetried) _selectedRetrySources |= 1U << _serverIndex;
+    }
     if (_serverIndex == 0) {
-        _requestServer(1, now);
+        _sourceRetried = false;
+        _requestServer(1);
         return;
     }
-    if (static_cast<Mode>(_mode) == Mode::ACQUIRE)
+    if (acquire)
         _finishAcquire(now);
     else
         _finishVerify(now);
@@ -365,8 +402,26 @@ void Esp8266BaseNTP::_finishVerify(uint32_t now) {
     _ntpUdp.stop();  // 周期校验只在采集的几秒内占用 UDP:2390，结束立即释放
 }
 
+void Esp8266BaseNTP::_retryOrAbort(uint32_t now, uint8_t index, const char* reason) {
+    if (static_cast<Mode>(_mode) != Mode::ACQUIRE || _sourceRetried) {
+        _abortCycle(now, reason);
+        return;
+    }
+    // Leave any valid sample from the other source intact. Closing the socket
+    // drops queued packets and the next request generates a fresh nonce.
+    _sourceRetried = true;
+    _waiting = false;
+    _ntpUdp.stop();
+    _serverIndex = index;
+    _retryPending = true;
+    _nextActionMs = now + NTP_RETRY_DELAY_MS;
+    ESP8266BASE_LOG_W_P("NTP ", "ntp_source_retry server=%s reason=%s",
+                      _serverName(index, true), reason);
+}
+
 void Esp8266BaseNTP::_abortCycle(uint32_t now, const char* reason) {
     _waiting = false;
+    _retryPending = false;
     _ntpUdp.stop();  // 退避/失败期间不常驻监听，下轮 _startCycle 重新 begin
     _sample[0] = core::Sample{};
     _sample[1] = core::Sample{};

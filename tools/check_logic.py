@@ -457,7 +457,7 @@ def test_ntp_manual_packet_validation() -> None:
                    ntp_cpp.index("void Esp8266BaseNTP::_advanceOrFinish")]
     if not poll.index("NTP_RESPONSE_TIMEOUT_MS") < poll.index("parsePacket()"):
         fail("NTP timeout must be checked before parsing a late packet")
-    send = ntp_cpp[ntp_cpp.index("bool Esp8266BaseNTP::_requestServer"):
+    send = ntp_cpp[ntp_cpp.index("void Esp8266BaseNTP::_requestServer"):
                    ntp_cpp.index("bool Esp8266BaseNTP::_pollResponse")]
     if not send.index("hostByName") < send.index("endPacket()"):
         fail("NTP DNS must resolve before the packet is sent")

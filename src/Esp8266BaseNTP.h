@@ -43,6 +43,15 @@
 #define ESP8266BASE_NTP_SERVER_3 ""
 #endif
 
+// Optional alternate endpoints operated by the respective primary provider.
+// Empty means retry the original name. Each provider still supplies one sample.
+#ifndef ESP8266BASE_NTP_SERVER_1_RETRY
+#define ESP8266BASE_NTP_SERVER_1_RETRY ""
+#endif
+#ifndef ESP8266BASE_NTP_SERVER_2_RETRY
+#define ESP8266BASE_NTP_SERVER_2_RETRY ""
+#endif
+
 class Esp8266BaseNTP {
 public:
     // 配置时区/拒绝 DHCP 时间源；WiFi 每次（重）连接调用。已获可信时间后
@@ -78,10 +87,13 @@ private:
     static bool     _logSwitched;    // 1B：日志时间格式是否已切换
     static bool     _uncertaintyMeasured; // 1B
     static bool     _waiting;        // 1B：正在等待某个源的 UDP 应答
+    static bool     _retryPending;   // 1B：等待下一轮主循环重试当前源
+    static bool     _sourceRetried;   // 1B：当前源已使用一次重试机会
     static bool     _activityActive; // 1B：安全关键活动运行中，暂停 DNS/UDP
     static bool     _refreshResolverAfterReconnect; // 1B：VERIFY 网络失败，下次重连重解析
     static uint8_t  _mode;           // 1B：Mode
     static uint8_t  _serverIndex;    // 1B：当前等待的源 0/1
+    static uint8_t  _selectedRetrySources; // 1B：获信轮次中使用备用域名的源
     static uint8_t  _attempts;       // 1B：采集失败退避计数
     static uint16_t _estimatedUncertaintyMs; // 2B：一致窗，不伪装硬上界
     static uint32_t _startedMs;      // 4B：本次 begin 时间
@@ -93,13 +105,14 @@ private:
 
     static bool _isDue(uint32_t now, uint32_t due);
     static void _startCycle(uint32_t now, Mode mode);
-    static bool _requestServer(uint8_t index, uint32_t now);
+    static void _requestServer(uint8_t index);
     static bool _pollResponse();   // 收到合法响应并入样，返回 true
     static void _advanceOrFinish(uint32_t now);
     static void _finishAcquire(uint32_t now);
     static void _finishVerify(uint32_t now);
+    static void _retryOrAbort(uint32_t now, uint8_t index, const char* reason);
     static void _abortCycle(uint32_t now, const char* reason);
-    static const char* _serverName(uint8_t index);  // PROGMEM 读到栈
+    static const char* _serverName(uint8_t index, bool retry);
 
     static void _finishSync(time_t t);
     static const char* _timeStr();
